@@ -13,6 +13,7 @@ from typing import Any
 import torch
 
 from .pipeline import PipelineLane, PipelineSchedule
+from .echo_bonus import EarlyBonusAutomaton
 
 
 @dataclass
@@ -182,3 +183,77 @@ class GreedyDecisionPolicy:
             first_rejected=first_rejected,
             second_rejected=second_rejected,
         )
+
+
+@dataclass
+class EchoDecisionBatch(DecisionBatch):
+    """A greedy decision batch that also carries q1 top-k bonus logits."""
+
+    q1_contexts: list[tuple[int, ...]] = field(default_factory=list)
+
+
+class EchoGreedyDecisionPolicy(GreedyDecisionPolicy):
+    """Greedy LoopSpec policy with ECHO-style automaton-backed q1 drafts.
+
+    q1 choices can come from the bonus automaton.  q2 and final choices remain
+    model argmax values, so the final readout retains the usual lossless
+    greedy verification boundary.
+    """
+
+    def __init__(self, max_rows: int, device: torch.device | str, *, ngram: int, max_breadth: int) -> None:
+        super().__init__(max_rows, device)
+        self.automaton = EarlyBonusAutomaton(ngram, max_breadth)
+        self.max_breadth = max_breadth
+        self.host = torch.empty(
+            (max_rows, max_breadth + 1), dtype=torch.int64, pin_memory=True
+        )
+        self.ready = torch.cuda.Event()
+
+    def queue(self, post_output, endpoints, lanes):
+        logits = post_output.next_token_logits
+        choices = torch.argmax(logits, dim=-1, keepdim=True)
+        q1_rows = [row for row, kind in endpoints.items() if kind == "q1"]
+        if q1_rows:
+            # The automaton is host-resident.  Upload only one chosen token per
+            # q1 row; top-k scores themselves stay in the normal GPU->host
+            # readback below, avoiding an extra synchronization.
+            cached = [
+                (row, self.automaton.candidate(lanes[row].context))
+                for row in q1_rows
+            ]
+            cached = [(row, token) for row, token in cached if token is not None]
+            if cached:
+                rows = torch.tensor([row for row, _ in cached], device=choices.device)
+                tokens = torch.tensor(
+                    [token for _, token in cached],
+                    device=choices.device,
+                    dtype=choices.dtype,
+                )
+                choices[rows, 0] = tokens
+
+        width = min(self.max_breadth, logits.shape[-1])
+        topk = torch.topk(logits[q1_rows], k=width, dim=-1).indices if q1_rows else None
+        packed = torch.empty((len(endpoints), self.max_breadth + 1), dtype=torch.int64, device=logits.device)
+        packed[:, 0] = choices[:, 0]
+        packed[:, 1:] = -1
+        if topk is not None:
+            packed[torch.tensor(q1_rows, device=logits.device), 1 : width + 1] = topk
+        rows = packed.shape[0]
+        self.host[:rows].copy_(packed, non_blocking=True)
+        self.ready.record()
+        return EchoDecisionBatch(
+            staged=(rows, self.max_breadth + 1),
+            q1_contexts=[lanes[row].context for row in q1_rows],
+        )
+
+    def read(self, lanes, endpoints, batch):
+        del lanes
+        rows, _ = batch.staged
+        self.ready.synchronize()
+        values = self.host[:rows].tolist()
+        for context, row in zip(batch.q1_contexts, (values[index] for index, kind in enumerate(endpoints.values()) if kind == "q1"), strict=True):
+            self.automaton.observe(context, row[1:])
+        return {
+            lane_row: [values[index][0]]
+            for index, lane_row in enumerate(endpoints)
+        }

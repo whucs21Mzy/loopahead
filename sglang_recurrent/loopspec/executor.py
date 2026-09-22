@@ -19,7 +19,7 @@ import torch
 
 from sglang.srt.model_executor.model_runner import ModelRunner
 
-from .decisions import GreedyDecisionPolicy
+from .decisions import EchoGreedyDecisionPolicy, GreedyDecisionPolicy
 from .pipeline import (
     PipelineLane,
     PipelineResult,
@@ -118,6 +118,8 @@ class LosslessLoopSpecExecutor:
         *,
         sampling: _SamplingOptions | None = None,
         generator: torch.Generator | None = None,
+        echo_ngram: int | None = None,
+        echo_max_breadth: int = 8,
         should_stop: Callable[[Sequence[int]], bool],
     ) -> None:
         """Set up lane state, eagerly prefill the prompt, and select the first token.
@@ -142,7 +144,16 @@ class LosslessLoopSpecExecutor:
         self.request = RecurrentRequest(runner, prompt_ids, max_new_tokens)
 
         if sampling is None:
-            self.decisions = GreedyDecisionPolicy(schedule.max_rows, runner.device)
+            self.decisions = (
+                EchoGreedyDecisionPolicy(
+                    schedule.max_rows,
+                    runner.device,
+                    ngram=echo_ngram,
+                    max_breadth=echo_max_breadth,
+                )
+                if echo_ngram is not None
+                else GreedyDecisionPolicy(schedule.max_rows, runner.device)
+            )
         else:
             self.decisions = SamplingDecisionPolicy(
                 schedule.max_rows,
@@ -405,6 +416,8 @@ def generate_loopspec(
     *,
     sampling: _SamplingOptions | None = None,
     generator: torch.Generator | None = None,
+    echo_ngram: int | None = None,
+    echo_max_breadth: int = 8,
     should_stop: Callable[[Sequence[int]], bool],
 ) -> tuple[list[int], dict[str, int | float]]:
     """Generate completion IDs for one prompt and return IDs plus timing/counters.
@@ -439,6 +452,8 @@ def generate_loopspec(
         max_new_tokens,
         sampling=sampling,
         generator=generator,
+        echo_ngram=echo_ngram,
+        echo_max_breadth=echo_max_breadth,
         should_stop=timed_should_stop,
     )
     torch.cuda.synchronize(runner.device)
@@ -448,7 +463,15 @@ def generate_loopspec(
     if timed_should_stop(output):
         executor.finish_without_pipeline()
     else:
-        output = continue_pipelined(first_token, max_new_tokens, executor)
+        prompt_context = (
+            tuple(prompt_ids[-(echo_ngram - 1) :]) if echo_ngram and echo_ngram > 1 else ()
+        )
+        output = continue_pipelined(
+            first_token,
+            max_new_tokens,
+            executor,
+            initial_context=prompt_context,
+        )
     torch.cuda.synchronize(runner.device)
 
     stats = executor.stats()

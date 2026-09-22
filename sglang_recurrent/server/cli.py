@@ -77,6 +77,20 @@ def main():
             "must be a multiple of K with K < D < R"
         ),
     )
+    parser.add_argument(
+        "--echo-ngram",
+        type=_positive_int,
+        help=(
+            "enable ECHO-style q1 bonus-logit retrieval with this n-gram "
+            "context length (greedy LoopSpec only)"
+        ),
+    )
+    parser.add_argument(
+        "--echo-max-breadth",
+        type=_positive_int,
+        default=8,
+        help="top-k q1 bonus candidates retained per ECHO automaton entry",
+    )
 
     argv = sys.argv[1:]
     if "--config" in argv:
@@ -94,6 +108,8 @@ def main():
             parser.error("--second must be greater than --first")
         if args.second % args.first:
             parser.error("--second must be a multiple of --first")
+    if args.echo_ngram is not None and not args.loopspec:
+        parser.error("--echo-ngram requires --loopspec")
     if args.loopspec and any(
         size != 1
         for size in (
@@ -166,6 +182,10 @@ def main():
         server_args.recurrent_second_step = (
             args.second // args.first if args.second is not None else None
         )
+        # ServerArgs does not own project-specific parser fields; preserve them
+        # explicitly for the LoopSpec child process.
+        server_args.echo_ngram = args.echo_ngram
+        server_args.echo_max_breadth = args.echo_max_breadth
 
     launch_server(
         server_args,

@@ -173,6 +173,8 @@ def make_loopspec_runner(
         set_random_seed(runner_args.random_seed)
         runner.recurrent_stages = stages
         runner.pipeline_schedule = schedule
+        runner.echo_ngram = getattr(server_args, "echo_ngram", None)
+        runner.echo_max_breadth = getattr(server_args, "echo_max_breadth", 8)
 
         # Prepare sampling too, even if the first request will be greedy.
         # Capacity follows internal live rows, not HTTP request concurrency.

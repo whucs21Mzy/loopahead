@@ -81,6 +81,21 @@ curl http://127.0.0.1:30000/generate \
 
 Set `"temperature": 1.0` and `"top_p": 0.7` in `sampling_params` to use sampling.
 
+### ECHO-style early-bonus retrieval (prototype)
+
+This repository also includes a greedy-only ECHO integration for looped
+transformers. At each q1 readout it records the top-k early bonus logits in a
+per-request n-gram automaton; later matching contexts use the stored candidate
+as a q1 draft. The final LoopSpec readout still verifies every draft, so
+committed greedy tokens remain lossless. It is intentionally separate from
+sampling, whose proposal distributions require exact correction.
+
+```bash
+CUDA_VISIBLE_DEVICES=0 uv run --locked --no-dev python -m sglang_recurrent.server \
+  --model models/Ouro-1.4B --loopspec --first 1 --second 2 \
+  --echo-ngram 4 --echo-max-breadth 8
+```
+
 ### Compare decoding modes
 
 Use the same launch command with the following decoding flags:

@@ -351,6 +351,8 @@ def _run_request(
         params.max_new_tokens,
         sampling=sampling,
         generator=generator,
+        echo_ngram=(None if sampling is not None else runner.echo_ngram),
+        echo_max_breadth=runner.echo_max_breadth,
         should_stop=should_stop,
     )
     # The callback and executor must agree on the entire committed sequence.

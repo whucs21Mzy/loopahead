@@ -40,6 +40,9 @@ class PipelineLane:
     # LoopSpec sampling: CUDA torch.Tensor [vocab_size], q2 residual proposal
     # probabilities; None without a q2 proposal or in greedy mode.
     second_state: Any = None
+    # Token history used only by the optional ECHO early-bonus automaton.  It
+    # is CPU metadata, bounded by the automaton n-gram at construction sites.
+    context: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -255,6 +258,8 @@ def continue_pipelined(
     first_token: int,
     max_new_tokens: int,
     executor: PipelineExecutor,
+    *,
+    initial_context: Sequence[int] = (),
 ) -> list[int]:
     """Return committed completion IDs, including the already chosen first token.
 
@@ -290,6 +295,7 @@ def continue_pipelined(
             stage=0,
             index=1,
             token=first_token,
+            context=tuple(initial_context) + (first_token,),
         )
     ]
 
@@ -355,6 +361,7 @@ def continue_pipelined(
                             branch=next_branch,
                             parent_branch=lane.branch,
                             origin_stage=end_stage,
+                            context=lane.context + (result.prediction,),
                         )
                     )
                     parents[next_branch] = lane.branch
@@ -395,6 +402,7 @@ def continue_pipelined(
                         branch=next_branch,
                         parent_branch=lane.branch,
                         origin_stage=final_stage,
+                        context=lane.context + (result.prediction,),
                     )
                     parents[next_branch] = lane.branch
                     next_branch += 1
