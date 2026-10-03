@@ -7,7 +7,7 @@ from typing import Any
 import torch
 from torch import nn
 
-from sglang.srt.layers.logits_processor import LogitsProcessor, LogitsProcessorOutput
+from sglang.srt.layers.logits_processor import LogitsMetadata, LogitsProcessor, LogitsProcessorOutput
 from sglang.srt.layers.vocab_parallel_embedding import ParallelLMHead
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.models.utils import WeightsMapper
@@ -55,6 +55,8 @@ class PreExecutor(nn.Module):
         *,
         embed_scale: float = 1.0,
         init_std: float | None = None,
+        initial_state_seed: int | None = None,
+        initial_state_max_positions: int | None = None,
     ) -> None:
         """Store the embedding, pre blocks, and state-init settings.
 
@@ -70,6 +72,25 @@ class PreExecutor(nn.Module):
         self.blocks = blocks
         self.embed_scale = embed_scale
         self.init_std = init_std
+        self.initial_state_seed = initial_state_seed
+        bank = None
+        if initial_state_seed is not None:
+            if init_std is None or not initial_state_max_positions or initial_state_max_positions < 1:
+                raise ValueError("position-indexed Raven initial states require a positive capacity and init_std")
+            # Diagnostic opt-in: one explicitly seeded CPU draw per absolute
+            # position, shared by every graph shape and speculative branch.
+            # Default serving still uses the released stochastic initializer.
+            generator = torch.Generator(device="cpu").manual_seed(initial_state_seed)
+            bank = torch.empty((initial_state_max_positions, embed_tokens.embedding_dim),
+                               dtype=embed_tokens.weight.dtype, device="cpu")
+            if init_std > 0:
+                nn.init.trunc_normal_(bank, mean=0.0, std=init_std,
+                                      a=-3 * init_std, b=3 * init_std, generator=generator)
+            else:
+                bank.zero_()
+            bank.mul_(embed_scale)
+            bank = bank.to(device=embed_tokens.weight.device)
+        self.register_buffer("initial_hidden_by_position", bank, persistent=False)
 
     @property
     def has_separate_hidden_state(self) -> bool:
@@ -82,6 +103,7 @@ class PreExecutor(nn.Module):
         *,
         device: torch.device | str | int,
         dtype: torch.dtype,
+        positions: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Return Raven hidden shaped [count, embedding_dim] on device/dtype.
 
@@ -95,6 +117,10 @@ class PreExecutor(nn.Module):
         """
         if self.init_std is None:
             raise RuntimeError("this pre executor has no separate hidden state")
+        if self.initial_hidden_by_position is not None:
+            if positions is None or positions.numel() != count:
+                raise ValueError("position-indexed initial state requires each row's absolute position")
+            return self.initial_hidden_by_position.index_select(0, positions.reshape(-1).long()).to(dtype=dtype)
         # TODO: The extra random draw has little impact on serving performance,
         # but randn can be replaced with torch.empty: trunc_normal_ or zero_
         # overwrites every value. This changes RNG consumption, so recheck
@@ -145,6 +171,7 @@ class PreExecutor(nn.Module):
             hidden.shape[0],
             device=hidden.device,
             dtype=hidden.dtype,
+            positions=positions,
         )
         return RecurrentState(
             hidden=recurrent_hidden,
@@ -162,17 +189,22 @@ class PostExecutor(nn.Module):
         final_norm: nn.Module | None,
         lm_head: ParallelLMHead,
         config: Any,
+        *,
+        normalize_before_blocks: bool = False,
     ) -> None:
         """Store post layers and an externally constructed vocabulary head.
 
         Pass an empty ModuleList when there are no post blocks.
-        blocks run before the optional final_norm. The builder configures
+        blocks run before the optional final_norm. normalize_before_blocks
+        additionally applies the same norm on entry (released Huginn only).
+        The builder configures
         lm_head, including any embedding weight sharing. config supplies
         vocabulary size and optional softcapping to the logits processor.
         """
         super().__init__()
         self.blocks = blocks
         self.final_norm = final_norm
+        self.normalize_before_blocks = normalize_before_blocks
         self.lm_head = lm_head
         self.logits_processor = LogitsProcessor(config)
 
@@ -190,10 +222,18 @@ class PostExecutor(nn.Module):
         Returns LogitsProcessorOutput, not a bare logits tensor.
         """
         hidden_states = state.hidden
+        if self.normalize_before_blocks:
+            hidden_states = self.final_norm(hidden_states)
         for block in self.blocks:
             hidden_states = block(state.positions, hidden_states, forward_batch)
         if self.final_norm is not None:
             hidden_states = self.final_norm(hidden_states)
+        if getattr(forward_batch, "loopspec_all_logits", False):
+            # The chain verifier needs one next-token distribution per EXTEND
+            # position. SGLang's ordinary prefill output keeps only the last.
+            metadata = LogitsMetadata.from_forward_batch(forward_batch)
+            logits = self.logits_processor._get_logits(hidden_states, self.lm_head, metadata)
+            return LogitsProcessorOutput(next_token_logits=logits)
         # SGLang selects the needed token rows and applies the vocabulary head.
         return self.logits_processor(input_ids, hidden_states, self.lm_head, forward_batch)
 

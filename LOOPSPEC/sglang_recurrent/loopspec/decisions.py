@@ -6,13 +6,14 @@ but packs five integers per row instead of greedy's single token ID. Neither
 policy updates executor statistics here; the executor counts final results.
 """
 
+import time
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 import torch
 
-from .pipeline import PipelineLane, PipelineSchedule
+from .pipeline import AlternateDraft, PipelineLane, PipelineSchedule
 from .echo_bonus import EarlyBonusAutomaton
 
 
@@ -28,6 +29,7 @@ class DecisionBatch:
 
     staged: tuple[int, int]  # (Number of endpoint rows, integer columns per row).
     proposal_states: dict[int, torch.Tensor] = field(default_factory=dict)
+    sync_wait_seconds: float = 0.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -61,12 +63,15 @@ class DecisionReadback:
             raise RuntimeError("LoopSpec decision readback requires CUDA")
         self.host = torch.empty(max_rows * 5, dtype=torch.int64, pin_memory=True)
         self.ready = torch.cuda.Event()
+        self.last_wait_seconds = 0.0
+        self.calls = 0
 
     def stage(self, decisions: torch.Tensor) -> tuple[int, int]:
         """Enqueue GPU-to-CPU copying and return (rows, columns) without waiting.
 
-        decisions is CUDA int64 [M, C], with M <= max_rows. C=1 for greedy;
-        sampling uses C=5: token, proposed, accepted_code, q1_reject, q2_reject.
+        decisions is CUDA int64 [M, C], with M <= max_rows. C=1 for native
+        greedy, up to 5 with optional target top-k reuse; sampling uses C=5:
+        token, proposed, accepted_code, q1_reject, q2_reject.
         Input rows follow the endpoint dictionary's iteration order. The caller
         ensures capacity and does not overwrite the source before the copy.
         """
@@ -86,16 +91,61 @@ class DecisionReadback:
         cannot change an already returned decision list.
         """
         rows, columns = staged
+        wait_started = time.perf_counter()
         self.ready.synchronize()
+        self.calls += 1
+        self.last_wait_seconds = time.perf_counter() - wait_started
         return self.host[: rows * columns].view(rows, columns).tolist()
 
 
 class GreedyDecisionPolicy:
     """Select greedy tokens and copy them back with one synchronization."""
 
-    def __init__(self, max_rows: int, device: torch.device | str) -> None:
+    def __init__(
+        self, max_rows: int, device: torch.device | str, *, target_topk_width: int = 0,
+        q1_topk_width: int = 0,
+        q2_topk_width: int = 0,
+    ) -> None:
         """Create reusable readback storage for at most max_rows CUDA decisions."""
+        if not 0 <= target_topk_width <= 4:
+            raise ValueError("target top-k width must be in [0, 4]")
+        if not 0 <= q1_topk_width <= 4:
+            raise ValueError("q1 top-k width must be in [0, 4]")
+        if not 0 <= q2_topk_width <= 4:
+            raise ValueError("q2 top-k width must be in [0, 4]")
+        if len({w for w in (target_topk_width, q1_topk_width, q2_topk_width) if w}) > 1:
+            raise ValueError("combined endpoint top-k widths must agree")
         self.readback = DecisionReadback(max_rows, device)
+        self.target_topk_width = target_topk_width
+        self.q1_topk_width = q1_topk_width
+        self.q2_topk_width = q2_topk_width
+
+    def _choices(self, logits: torch.Tensor, endpoints: Mapping[int, str]) -> torch.Tensor:
+        # Keep argmax independent of topk: ties in topk must never change the
+        # authoritative greedy ID. Only q1 rows pay the optional early-logit
+        # reduction; no additional model forward or CPU synchronization.
+        choices = torch.argmax(logits, dim=-1, keepdim=True)
+        if self.target_topk_width:
+            topk = logits.topk(min(self.target_topk_width, logits.shape[-1]), dim=-1).indices
+        elif getattr(self, "q1_topk_width", 0) or getattr(self, "q2_topk_width", 0):
+            width = min(max(getattr(self, "q1_topk_width", 0),
+                            getattr(self, "q2_topk_width", 0)), logits.shape[-1])
+            topk = torch.full((logits.shape[0], width), -1, device=logits.device, dtype=torch.int64)
+            kinds = list(endpoints.values())
+            selected = {name for name in ("q1", "q2") if getattr(self, f"{name}_topk_width", 0)}
+            start = 0
+            while start < len(kinds):
+                if kinds[start] not in selected:
+                    start += 1
+                    continue
+                end = start + 1
+                while end < len(kinds) and kinds[end] in selected:
+                    end += 1
+                topk[start:end] = logits[start:end].topk(width, dim=-1).indices
+                start = end
+        else:
+            return choices
+        return torch.cat((choices, topk), dim=1)
 
     def queue(
         self,
@@ -109,12 +159,15 @@ class GreedyDecisionPolicy:
         LogitsProcessorOutput for decode or a SimpleNamespace for first-token
         selection; Any avoids importing SGLang only to annotate this interface.
         Its rows follow endpoints order, where each key is an index into lanes
-        and each value is "q1", "q2", or "final". Greedy argmax needs neither
-        the labels nor lane history; retain these arguments for the policy API.
-        Return a pending DecisionBatch with one integer column and no proposals.
+        and each value is "q1", "q2", or "final". Greedy argmax needs no
+        lane history. Optional early top-k sampling uses the endpoint labels.
+        Return a pending DecisionBatch with the greedy ID in column zero and,
+        when enabled, top-k IDs in the remaining columns (-1 for unsampled
+        non-q1 rows in early-only mode).
         """
-        del endpoints, lanes
-        choices = torch.argmax(post_output.next_token_logits, dim=-1, keepdim=True)
+        del lanes
+        logits = post_output.next_token_logits
+        choices = self._choices(logits, endpoints)
         return DecisionBatch(self.readback.stage(choices))
 
     def read(
@@ -132,6 +185,7 @@ class GreedyDecisionPolicy:
         """
         del lanes
         decisions = self.readback.read(batch.staged)
+        batch.sync_wait_seconds = self.readback.last_wait_seconds
         return dict(zip(endpoints, decisions, strict=True))
 
     def resolve(
@@ -186,10 +240,53 @@ class GreedyDecisionPolicy:
 
 
 @dataclass
+class DeferredGreedyBatch(DecisionBatch):
+    choices: Any = None  # Independent argmax tensor, never a logits view.
+    peer: Any = None
+    decoded: list[list[int]] | None = None
+
+
+class WindowGreedyDecisionPolicy(GreedyDecisionPolicy):
+    """Keep two ordinary argmax tensors on device, transfer/await once.
+
+    The second batch's resolve is deliberately delayed until its actual logical
+    cycle, after first-cycle q2/final selection updates the real lane history.
+    """
+    def __init__(self, max_rows, device, *, target_topk_width=0, q1_topk_width=0,
+                 q2_topk_width=0):
+        super().__init__(max_rows * 2, device, target_topk_width=target_topk_width,
+                         q1_topk_width=q1_topk_width, q2_topk_width=q2_topk_width)
+
+    def queue(self, post_output, endpoints, lanes):
+        logits = post_output.next_token_logits
+        choices = self._choices(logits, endpoints)
+        return DeferredGreedyBatch(tuple(choices.shape), choices=choices)
+
+    def read(self, lanes, endpoints, batch):
+        if batch.decoded is None:
+            choices = batch.choices
+            if batch.peer is not None:
+                choices = torch.cat((choices, batch.peer.choices), dim=0)
+            values = self.readback.read(self.readback.stage(choices))
+            batch.sync_wait_seconds = self.readback.last_wait_seconds
+            batch.decoded = values[:batch.staged[0]]
+            if batch.peer is not None:
+                batch.peer.decoded = values[batch.staged[0]:]
+            # Do not retain GPU snapshots after CPU consumption.
+            batch.choices = None
+            if batch.peer is not None:
+                batch.peer.choices = None
+        return dict(zip(endpoints, batch.decoded, strict=True))
+
+
+@dataclass
 class EchoDecisionBatch(DecisionBatch):
     """A greedy decision batch that also carries q1 top-k bonus logits."""
 
     q1_contexts: list[tuple[int, ...]] = field(default_factory=list)
+    q1_positions: list[int] = field(default_factory=list)
+    q1_chains: list[tuple[int, ...]] = field(default_factory=list)
+    q1_sources: list[tuple[str, ...]] = field(default_factory=list)
 
 
 class EchoGreedyDecisionPolicy(GreedyDecisionPolicy):
@@ -200,60 +297,300 @@ class EchoGreedyDecisionPolicy(GreedyDecisionPolicy):
     greedy verification boundary.
     """
 
-    def __init__(self, max_rows: int, device: torch.device | str, *, ngram: int, max_breadth: int) -> None:
+    def __init__(
+        self,
+        max_rows: int,
+        device: torch.device | str,
+        *,
+        ngram: int,
+        max_breadth: int,
+        chain_depth: int = 0,
+        chain_branches: int = 1,
+        chain_logit_gap: float = 1.0,
+        history_min_support: int = 1,
+        history_min_agreement: float = 0.0,
+        history_logit_gap: float | None = None,
+        bonus_logit_gap: float | None = None,
+    ) -> None:
         super().__init__(max_rows, device)
+        if chain_depth < 0 or chain_logit_gap < 0:
+            raise ValueError("ECHO chain depth and logit gap must be nonnegative")
+        if chain_branches not in (1, 2) or (chain_branches > 1 and chain_depth == 0):
+            raise ValueError("ECHO multi-chain requires depth and supports at most 2 q1 children")
+        if history_min_support < 1 or not 0 <= history_min_agreement <= 1:
+            raise ValueError("ECHO history support must be positive and agreement in [0, 1]")
+        if (history_logit_gap is not None and history_logit_gap < 0) or (
+            bonus_logit_gap is not None and bonus_logit_gap < 0
+        ):
+            raise ValueError("ECHO source-specific logit gaps must be nonnegative")
         self.automaton = EarlyBonusAutomaton(ngram, max_breadth)
+        self.defer_verified_history = False
         self.max_breadth = max_breadth
+        self.chain_depth = chain_depth
+        self.chain_branches = chain_branches
+        self.chain_logit_gap = chain_logit_gap
+        self.history_min_support = history_min_support
+        self.history_min_agreement = history_min_agreement
+        self.history_logit_gap = chain_logit_gap if history_logit_gap is None else history_logit_gap
+        self.bonus_logit_gap = chain_logit_gap if bonus_logit_gap is None else bonus_logit_gap
+        self.chain_offered = 0
+        self.chain_selected = 0
+        self.chain_accepted = 0
+        # Offered/selected include speculative q1 lanes; verified counts only
+        # proposals that actually reach a final readout.
+        self.chain_offered_by_source = dict.fromkeys(("history", "bonus"), 0)
+        self.chain_selected_by_source = dict.fromkeys(("history", "bonus"), 0)
+        self.chain_verified_by_source = dict.fromkeys(("history", "bonus"), 0)
+        self.chain_accepted_by_source = dict.fromkeys(("history", "bonus"), 0)
+        self.chain_selected_override = 0
+        self.chain_verified_override = 0
+        self.chain_accepted_override = 0
+        self.chain_verified = 0
+        self.chain_override_native_would_accept = 0
+        self.chain_override_counts_by_source = {
+            stage: dict.fromkeys(("history", "bonus"), 0)
+            for stage in ("selected", "verified", "accepted", "native_would_accept")
+        }
+        self.multi_alternates_offered = 0
+        self.multi_alternates_verified = 0
+        self.multi_alternates_accepted = 0
+        self.multi_alternates_by_source = {
+            stage: dict.fromkeys(("history", "bonus"), 0)
+            for stage in ("offered", "verified", "accepted")
+        }
         self.host = torch.empty(
-            (max_rows, max_breadth + 1), dtype=torch.int64, pin_memory=True
+            (max_rows, max_breadth + 3), dtype=torch.int64, pin_memory=True
         )
         self.ready = torch.cuda.Event()
 
     def queue(self, post_output, endpoints, lanes):
         logits = post_output.next_token_logits
         choices = torch.argmax(logits, dim=-1, keepdim=True)
-        q1_rows = [row for row, kind in endpoints.items() if kind == "q1"]
-        if q1_rows:
-            # The automaton is host-resident.  Upload only one chosen token per
-            # q1 row; top-k scores themselves stay in the normal GPU->host
-            # readback below, avoiding an extra synchronization.
-            cached = [
-                (row, self.automaton.candidate(lanes[row].context))
-                for row in q1_rows
-            ]
-            cached = [(row, token) for row, token in cached if token is not None]
-            if cached:
-                rows = torch.tensor([row for row, _ in cached], device=choices.device)
-                tokens = torch.tensor(
-                    [token for _, token in cached],
-                    device=choices.device,
-                    dtype=choices.dtype,
-                )
-                choices[rows, 0] = tokens
-
+        native_choices = choices.clone()
+        used_chain = torch.zeros(len(endpoints), dtype=torch.bool, device=logits.device)
+        # ``endpoints`` keys are indexes into the full live-lane list, whereas
+        # post_output rows are packed in endpoint insertion order.  Keep both
+        # coordinate systems separate: lane rows select context metadata and
+        # endpoint positions select logits/packed tensors.
+        q1_positions = [
+            position
+            for position, kind in enumerate(endpoints.values())
+            if kind == "q1"
+        ]
+        q1_lane_rows = [list(endpoints)[position] for position in q1_positions]
+        q1_chains: list[tuple[int, ...]] = []
+        q1_sources: list[tuple[str, ...]] = []
+        chain_allow: dict[int, bool] = {}
+        chain_source_by_position: dict[int, str] = {}
         width = min(self.max_breadth, logits.shape[-1])
-        topk = torch.topk(logits[q1_rows], k=width, dim=-1).indices if q1_rows else None
-        packed = torch.empty((len(endpoints), self.max_breadth + 1), dtype=torch.int64, device=logits.device)
+        topk = (
+            torch.topk(logits[q1_positions], k=width, dim=-1).indices
+            if q1_positions
+            else None
+        )
+        if q1_lane_rows:
+            # The automaton is host-resident. Upload only candidate IDs; keep
+            # confidence gating and top-k membership on GPU before readback.
+            if self.chain_depth:
+                drafts = [
+                    (lanes[row].chain_suffix, lanes[row].chain_suffix_sources)
+                    if lanes[row].chain_suffix
+                    else self.automaton.chain_with_sources(
+                        lanes[row].context,
+                        self.chain_depth,
+                        min_history_support=self.history_min_support,
+                        min_history_agreement=self.history_min_agreement,
+                    )
+                    for row in q1_lane_rows
+                ]
+                q1_chains = [tokens for tokens, _ in drafts]
+                q1_sources = [sources for _, sources in drafts]
+                if any(len(chain) != len(sources) for chain, sources in drafts):
+                    raise RuntimeError("ECHO chain tokens and source labels diverged")
+                self.chain_offered += sum(bool(chain) for chain in q1_chains)
+                for sources in q1_sources:
+                    if sources:
+                        self.chain_offered_by_source[sources[0]] += 1
+                for position, lane_row, chain, sources in zip(
+                    q1_positions, q1_lane_rows, q1_chains, q1_sources, strict=True
+                ):
+                    if not chain:
+                        continue
+                    chain_source_by_position[position] = sources[0]
+                    if sources[0] == "history":
+                        support, total = self.automaton.history_head_stats(
+                            lanes[lane_row].context, chain[0]
+                        )
+                        chain_allow[position] = (
+                            support >= self.history_min_support
+                            and support / total >= self.history_min_agreement
+                        )
+                    else:
+                        chain_allow[position] = True
+                cached = [
+                    (position, chain[0])
+                    for position, chain in zip(q1_positions, q1_chains, strict=True)
+                    if chain
+                ]
+            else:
+                cached = [
+                    (position, self.automaton.candidate(lanes[row].context))
+                    for position, row in zip(q1_positions, q1_lane_rows, strict=True)
+                ]
+                cached = [(position, token) for position, token in cached if token is not None]
+            if cached:
+                rows = torch.tensor([position for position, _ in cached], device=choices.device)
+                tokens = torch.tensor(
+                    [token for _, token in cached], device=choices.device, dtype=choices.dtype
+                )
+                if self.chain_depth:
+                    # Compare on GPU: no extra host synchronization. The token
+                    # must be in q1's top-k and close to its native top-1.
+                    local_rows = torch.tensor(
+                        [q1_positions.index(position) for position, _ in cached],
+                        device=choices.device,
+                    )
+                    in_topk = (topk[local_rows] == tokens[:, None]).any(dim=1)
+                    gap = logits[rows, choices[rows, 0]] - logits[rows, tokens]
+                    gap_limits = torch.tensor(
+                        [
+                            self.history_logit_gap
+                            if chain_source_by_position[position] == "history"
+                            else self.bonus_logit_gap
+                            for position, _ in cached
+                        ],
+                        device=choices.device, dtype=gap.dtype,
+                    )
+                    use_chain = in_topk & (gap <= gap_limits)
+                    use_chain &= torch.tensor(
+                        [chain_allow[position] for position, _ in cached],
+                        device=choices.device, dtype=torch.bool,
+                    )
+                    # Equal logits can have different token IDs. A zero gap
+                    # must reproduce native argmax exactly, including ties.
+                    use_chain &= (gap_limits != 0) | (tokens == choices[rows, 0])
+                    used_chain[rows] = use_chain
+                    if self.chain_branches == 1:
+                        choices[rows, 0] = torch.where(use_chain, tokens, choices[rows, 0])
+                else:
+                    choices[rows, 0] = tokens
+        packed = torch.empty((len(endpoints), self.max_breadth + 3), dtype=torch.int64, device=logits.device)
         packed[:, 0] = choices[:, 0]
-        packed[:, 1:] = -1
+        # Preserve the native argmax separately: topk's ordering may differ
+        # on tied logits. The explicit gate flag prevents counting a fallback
+        # to native argmax as selected when its ID happens to equal the chain.
+        packed[:, 1] = native_choices[:, 0]
+        packed[:, 2] = used_chain
+        packed[:, 3:] = -1
         if topk is not None:
-            packed[torch.tensor(q1_rows, device=logits.device), 1 : width + 1] = topk
+            packed[
+                torch.tensor(q1_positions, device=logits.device), 3 : width + 3
+            ] = topk
         rows = packed.shape[0]
         self.host[:rows].copy_(packed, non_blocking=True)
         self.ready.record()
         return EchoDecisionBatch(
-            staged=(rows, self.max_breadth + 1),
-            q1_contexts=[lanes[row].context for row in q1_rows],
+            staged=(rows, self.max_breadth + 3),
+            q1_contexts=[lanes[row].context for row in q1_lane_rows],
+            q1_positions=q1_positions,
+            q1_chains=q1_chains,
+            q1_sources=q1_sources,
         )
 
     def read(self, lanes, endpoints, batch):
-        del lanes
         rows, _ = batch.staged
+        wait_started = time.perf_counter()
         self.ready.synchronize()
+        batch.sync_wait_seconds = time.perf_counter() - wait_started
         values = self.host[:rows].tolist()
-        for context, row in zip(batch.q1_contexts, (values[index] for index, kind in enumerate(endpoints.values()) if kind == "q1"), strict=True):
-            self.automaton.observe(context, row[1:])
+        for context, position in zip(batch.q1_contexts, batch.q1_positions, strict=True):
+            row = values[position]
+            self.automaton.observe(context, row[3:])
+        if self.chain_depth:
+            for position, chain, sources in zip(
+                batch.q1_positions,
+                batch.q1_chains,
+                batch.q1_sources,
+                strict=True,
+            ):
+                lane_row = list(endpoints)[position]
+                selected = bool(chain and values[position][2])
+                source = sources[0] if selected else ""
+                if self.chain_branches > 1:
+                    # Native q1 remains the primary child. The ECHO head is a
+                    # sibling only when distinct; both share this one readback.
+                    alternate = selected and chain[0] != values[position][1]
+                    lanes[lane_row].q1_alternates = (
+                        (AlternateDraft(chain[0], chain[1:], sources[1:], source),)
+                        if alternate else ()
+                    )
+                    lanes[lane_row].chain_suffix = chain[1:] if selected and not alternate else ()
+                    lanes[lane_row].chain_suffix_sources = (
+                        sources[1:] if selected and not alternate else ()
+                    )
+                    lanes[lane_row].chain_selected = bool(selected and not alternate)
+                    lanes[lane_row].chain_source = source if selected and not alternate else ""
+                    lanes[lane_row].chain_overrode_native = False
+                    lanes[lane_row].chain_native_token = values[position][1]
+                    if selected and not alternate:
+                        self.chain_selected += 1
+                        self.chain_selected_by_source[source] += 1
+                    if alternate:
+                        self.multi_alternates_offered += 1
+                        self.multi_alternates_by_source["offered"][source] += 1
+                    continue
+                overrode_native = bool(selected and values[position][0] != values[position][1])
+                lanes[lane_row].chain_selected = selected
+                lanes[lane_row].chain_source = source
+                lanes[lane_row].chain_overrode_native = overrode_native
+                lanes[lane_row].chain_native_token = values[position][1] if selected else None
+                lanes[lane_row].chain_suffix = chain[1:] if selected else ()
+                lanes[lane_row].chain_suffix_sources = sources[1:] if selected else ()
+                self.chain_selected += selected
+                if selected:
+                    self.chain_selected_by_source[source] += 1
+                    self.chain_selected_override += overrode_native
+                    if overrode_native:
+                        self.chain_override_counts_by_source["selected"][source] += 1
         return {
             lane_row: [values[index][0]]
             for index, lane_row in enumerate(endpoints)
         }
+
+    def resolve(self, lane, endpoint_kind, decision, proposal_state, schedule):
+        outcome = super().resolve(lane, endpoint_kind, decision, proposal_state, schedule)
+        if self.chain_branches > 1 and lane.q1_alternates:
+            alternate = lane.q1_alternates[0]
+            if endpoint_kind == "q2" and outcome.prediction == alternate.token:
+                outcome = replace(outcome, proposed=False, proposal_action=None)
+            elif endpoint_kind == "final" and lane.first_token is not None:
+                self.multi_alternates_verified += 1
+                source = alternate.source
+                self.multi_alternates_by_source["verified"][source] += 1
+                if outcome.prediction == alternate.token:
+                    self.multi_alternates_accepted += 1
+                    self.multi_alternates_by_source["accepted"][source] += 1
+                    outcome = replace(
+                        outcome,
+                        accepted_stage=schedule.proposal_stage,
+                        first_rejected=False,
+                        second_rejected=False,
+                    )
+        if self.chain_depth and endpoint_kind == "final" and lane.context:
+            if not self.defer_verified_history:
+                self.automaton.observe_verified(lane.context, outcome.prediction)
+            if lane.chain_selected and lane.first_token is not None:
+                accepted = outcome.accepted_stage == schedule.proposal_stage
+                self.chain_verified += 1
+                self.chain_verified_by_source[lane.chain_source] += 1
+                self.chain_accepted += accepted
+                self.chain_accepted_by_source[lane.chain_source] += accepted
+                if lane.chain_overrode_native:
+                    self.chain_verified_override += 1
+                    self.chain_accepted_override += accepted
+                    self.chain_override_counts_by_source["verified"][lane.chain_source] += 1
+                    self.chain_override_counts_by_source["accepted"][lane.chain_source] += accepted
+                    native_would_accept = outcome.prediction == lane.chain_native_token
+                    self.chain_override_native_would_accept += native_would_accept
+                    self.chain_override_counts_by_source["native_would_accept"][lane.chain_source] += native_would_accept
+        return outcome

@@ -32,6 +32,7 @@ MANIFEST
 # Environments / editors
 .env
 .venv
+.venv-looped/
 env/
 venv/
 ENV/
@@ -41,6 +42,7 @@ ENV/
 # Eval dumps
 data/*/model_answer/*.jsonl
 data/*/model_answer/*.bottleneck.jsonl
+results/
 *.log
 
 # Cython

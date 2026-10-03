@@ -345,7 +345,18 @@ def _run_request(
             _send_output(send_to_detokenizer, req)
         return req.finished()
 
-    output_ids, stats = generate_loopspec(
+    if sampling is None and runner.echo_q1_block_size:
+        from ..loopspec.echo_q1_block import generate_echo_q1_block
+
+        output_ids, stats = generate_echo_q1_block(
+            runner, req.origin_input_ids, params.max_new_tokens,
+            ngram=runner.echo_ngram,
+            max_breadth=runner.echo_max_breadth,
+            block_size=runner.echo_q1_block_size,
+            should_stop=should_stop,
+        )
+    else:
+        output_ids, stats = generate_loopspec(
         runner,
         req.origin_input_ids,
         params.max_new_tokens,
@@ -353,8 +364,38 @@ def _run_request(
         generator=generator,
         echo_ngram=(None if sampling is not None else runner.echo_ngram),
         echo_max_breadth=runner.echo_max_breadth,
+        echo_chain_depth=runner.echo_chain_depth,
+        echo_q1_graph_prefetch=runner.echo_q1_graph_prefetch,
+        echo_q1_tree_nodes=runner.echo_q1_tree_nodes,
+        echo_q1_tree_adaptive_budget=runner.echo_q1_tree_adaptive_budget,
+        echo_q1_tree_target_logits=runner.echo_q1_tree_target_logits,
+        echo_q1_tree_depth=runner.echo_q1_tree_depth,
+        echo_q1_tree_min_mean_accepted=runner.echo_q1_tree_min_mean_accepted,
+        echo_q1_tree_min_history_support=runner.echo_q1_tree_min_history_support,
+        echo_q1_tree_warmup_tokens=runner.echo_q1_tree_warmup_tokens,
+        echo_q1_block_consume=runner.echo_q1_block_consume,
+        echo_q1_block_commit=runner.echo_q1_block_commit,
+        echo_q1_block_bonus_prefetch=runner.echo_q1_block_bonus_prefetch,
+        echo_q1_block_bonus_q2_overlap=runner.echo_q1_block_bonus_q2_overlap,
+        echo_q1_block_bonus_wavefront=runner.echo_q1_block_bonus_wavefront,
+        echo_q1_block_bonus_tree_cache=runner.echo_q1_block_bonus_tree_cache,
+        echo_q1_block_min_tokens=runner.echo_q1_block_min_tokens,
+        echo_q1_block_min_acceptance_ratio=runner.echo_q1_block_min_acceptance_ratio,
+        echo_q1_tree_early_launch=runner.echo_q1_tree_early_launch,
+        echo_q1_tree_static_memory=runner.echo_q1_tree_static_memory,
+        echo_q1_tree_history_only=runner.echo_q1_tree_history_only,
+        echo_q1_tree_committed_logits_only=(
+            runner.echo_q1_tree_committed_logits_only
+        ),
+        echo_q2_tree_prefetch=runner.echo_q2_tree_prefetch,
+        echo_chain_branches=runner.echo_chain_branches,
+        echo_chain_logit_gap=runner.echo_chain_logit_gap,
+        echo_history_min_support=runner.echo_history_min_support,
+        echo_history_min_agreement=runner.echo_history_min_agreement,
+        echo_history_logit_gap=runner.echo_history_logit_gap,
+        echo_bonus_logit_gap=runner.echo_bonus_logit_gap,
         should_stop=should_stop,
-    )
+        )
     # The callback and executor must agree on the entire committed sequence.
     if list(req.output_ids) != list(output_ids):
         raise RuntimeError("LoopSpec request state diverged from pipeline output")

@@ -99,6 +99,97 @@ python evaluation/speed.py data/spec_bench/model_answer/<echo>.jsonl \
   --base-path data/spec_bench/model_answer/<vanilla>.jsonl
 ```
 
+## Experimental: standalone ECHO for Looped Transformers
+
+`echo/model/looped_ouro.py` and `echo/inference/looped_echo.py` provide a
+separate Ouro backend. This path does **not** use LoopSpec's lanes or
+speculative pipeline. It preserves ECHO's Aho--Corasick multi-path draft tree,
+tree attention, frequent shallow-logit updates, and final-model correction,
+but moves the split boundary from a physical decoder layer to a recurrent
+Universal Transformer (UT) step:
+
+```text
+token embeddings
+  -> shared 24-layer stack, UT steps [0, K)       # tree verification
+  -> compact the accepted root-to-leaf KV path
+  -> shared 24-layer stack, UT steps [K, S)       # linear target verification
+```
+
+Ouro-1.4B has `S=4`. With `--shallow-steps 2`, its 96 logical cache slots are
+split into 48 shallow and 48 deep slots even though only 24 physical layer
+weights exist. Rejected tentative suffixes are rolled back in all logical
+slots; a target correction is then run through all four UT steps.
+
+Use an environment with CUDA PyTorch already installed. Keep it separate from
+LoopSpec because Ouro's bundled model code requires `transformers<4.56`:
+
+```bash
+python -m venv .venv-looped
+source .venv-looped/bin/activate
+pip install -r requirements-looped.txt
+pip install -e ./echo/automaton
+```
+
+If the environment already exists, run tests with its interpreter explicitly;
+`../LOOPSPEC/.venv` uses a newer Transformers version and raises
+`KeyError: 'default'` while initializing Ouro's RoPE:
+
+```bash
+HF_HOME="../.hf-cache" PYTHONPATH="$PWD" \
+  .venv-looped/bin/python -m unittest discover -s tests -q
+```
+
+Single-prompt smoke test:
+
+```bash
+CUDA_VISIBLE_DEVICES=3 HF_HOME="$PWD/.hf-cache" \
+python evaluation/inference_echo_looped.py \
+  --model-path ../LOOPSPEC/models/Ouro-1.4B \
+  --shallow-steps 2 --verification-threshold 5 \
+  --max-num-draft 64 --max-breadth 8 --ngram 4 \
+  --prompt 'Solve: 17 * 23 ='
+```
+
+To put shallow draft recurrence on physical GPU 5 and remaining target
+recurrence on physical GPU 6, expose both cards and use their process-local
+indices. The model weights are replicated because Ouro reuses the same 24
+physical layers at every UT step; shallow and deep KV caches stay on their
+owning cards and only accepted hidden states are transferred:
+
+```bash
+CUDA_VISIBLE_DEVICES=5,6 HF_HOME="$PWD/.hf-cache" \
+python evaluation/inference_echo_looped.py \
+  --model-path ../LOOPSPEC/models/Ouro-1.4B \
+  --draft-device cuda:0 --target-device cuda:1 \
+  --shallow-steps 2 --verification-threshold 5 \
+  --max-num-draft 64 --max-breadth 8 --ngram 4 \
+  --prompt 'Solve: 17 * 23 ='
+```
+
+This mode reports synchronized `draft_seconds`, `transfer_seconds`, and
+`target_seconds` separately. These profiling synchronizations are deliberate;
+use them for stage attribution rather than peak asynchronous throughput.
+
+GSM8K-compatible JSONL generation (use `--question-end 20` for a short run):
+
+```bash
+CUDA_VISIBLE_DEVICES=3 HF_HOME="$PWD/.hf-cache" \
+python evaluation/inference_echo_looped.py \
+  --model-path ../LOOPSPEC/models/Ouro-1.4B \
+  --bench-name gsm8k --model-id ouro-1.4b \
+  --shallow-steps 2 --verification-threshold 5 \
+  --max-new-tokens 512
+```
+
+For GSM8K/MGSM the runner stops before the next `\n\nQ:` by default, matching
+the benchmark's completion boundary. Repeat `--stop STRING` to override the
+default with one or more explicit stop strings.
+
+Current scope is greedy decoding, batch size 1, Ouro checkpoints with full
+attention, and correctness-first dynamic cache compaction. It is suitable for
+algorithm/acceptance experiments; preallocated cache kernels and CUDA graphs
+are still needed before treating its throughput as a final systems result.
+
 ## Citation
 
 ```bibtex

@@ -1,5 +1,6 @@
 """Sampling endpoint decisions for the LoopSpec pipeline."""
 
+import time
 from dataclasses import dataclass
 
 import torch
@@ -254,6 +255,7 @@ class SamplingDecisionPolicy:
 
     def read(self, lanes, endpoints, batch):
         values = self.readback.read(batch.staged)
+        batch.sync_wait_seconds = self.readback.last_wait_seconds
         decisions = dict(zip(endpoints, values, strict=True))
         rejected = [
             (row, decision)
@@ -273,7 +275,9 @@ class SamplingDecisionPolicy:
                 self.rejection_host[index],
             )
         self.rejection_ready.record()
+        wait_started = time.perf_counter()
         self.rejection_ready.synchronize()
+        batch.sync_wait_seconds += time.perf_counter() - wait_started
         results = self.rejection_host[: len(rejected)].tolist()
         for (_, decision), result in zip(rejected, results, strict=True):
             token, second_accepted, second_rejected = result

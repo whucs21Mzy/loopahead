@@ -14,6 +14,8 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from typing import Literal
 
+import torch
+
 from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
 from sglang.srt.mem_cache.cache_init_params import CacheInitParams
 from sglang.srt.mem_cache.radix_cache import RadixCache
@@ -61,6 +63,8 @@ class TimelineCursor:
     # Decode KV IDs this cursor must eventually release, including inherited
     # ownership. Excludes borrowed ancestor slots and eager-prefill allocations.
     owned_kv_slots: list[int] = field(default_factory=list)
+    # Eager EXTEND blocks use SGLang's allocator, not the decode graph ring.
+    eager_kv_chunks: list[tuple[int, torch.Tensor]] = field(default_factory=list)
 
 
 class _TimelineManager:
@@ -240,7 +244,11 @@ class _TimelineManager:
         The caller must order outstanding graph use before row/slot reuse.
         This is bookkeeping, not a GPU synchronization or K/V tensor clear.
         """
-        self.runner.decode_cuda_graph_runner.release_decode_slots(cursor.owned_kv_slots)
+        if cursor.owned_kv_slots:
+            self.runner.decode_cuda_graph_runner.release_decode_slots(cursor.owned_kv_slots)
+        for _, slots in cursor.eager_kv_chunks:
+            self.runner.token_to_kv_pool_allocator.free(slots)
+        cursor.eager_kv_chunks.clear()
         if cursor.request is None:
             raise RuntimeError("timeline cursor has no SGLang request")
 
@@ -307,6 +315,60 @@ class BranchManager:
         """
         return self._timeline_manager.create_prefilled(timeline_name, input_ids)
 
+    def root_cursors(self) -> tuple[dict[int, TimelineCursor], dict[int, TimelineCursor], dict[int, TimelineCursor]]:
+        """Expose the sole committed timelines for eager chain verification."""
+        root = self._branch_nodes[0]
+        return root.pre_cursors, root.core_cursors, root.post_cursors
+
+    def prepare_root_extend(
+        self, cursor: TimelineCursor, prefix_ids: Sequence[int], token_ids: Sequence[int]
+    ) -> ForwardBatch:
+        """Prepare a causal SGLang EXTEND on an existing root request row."""
+        if not token_ids or cursor.seq_len != len(prefix_ids) or cursor.request is None:
+            raise ValueError("root EXTEND prefix length or draft is invalid")
+        request = cursor.request
+        request.prefix_indices = self._timeline_manager.runner.req_to_token_pool.req_to_token[
+            cursor.req_pool_idx, : cursor.seq_len
+        ].to(torch.int64).clone()
+        request.origin_input_ids = array("q", (*prefix_ids, *token_ids))
+        request.full_untruncated_fill_ids = request.origin_input_ids
+        request.fill_len = len(request.origin_input_ids)
+        request.set_extend_input_len(len(token_ids))
+        runner = self._timeline_manager.runner
+        batch = ScheduleBatch.init_new(
+            reqs=[request],
+            req_to_token_pool=runner.req_to_token_pool,
+            token_to_kv_pool_allocator=runner.token_to_kv_pool_allocator,
+            tree_cache=self._timeline_manager._disabled_tree_cache(),
+            model_config=runner.model_config,
+            enable_overlap=False,
+            spec_algorithm=SpeculativeAlgorithm.NONE,
+        )
+        batch.prepare_for_extend()
+        if batch.input_ids is None and batch.prefill_input_ids_cpu is not None:
+            batch.input_ids = batch.prefill_input_ids_cpu.to(batch.device, non_blocking=True)
+            batch.prefill_input_ids_cpu = None
+        return ForwardBatch.init_new(batch, runner)
+
+    def truncate_root_eager(self, cursor: TimelineCursor, target_len: int) -> None:
+        """Discard speculative tail KV without touching the committed prefix."""
+        if target_len > cursor.seq_len:
+            raise ValueError("cannot extend a cursor while truncating")
+        allocator = self._timeline_manager.runner.token_to_kv_pool_allocator
+        while cursor.eager_kv_chunks and cursor.eager_kv_chunks[-1][0] >= target_len:
+            start, slots = cursor.eager_kv_chunks.pop()
+            allocator.free(slots)
+        if cursor.eager_kv_chunks:
+            start, slots = cursor.eager_kv_chunks[-1]
+            if start < target_len < start + len(slots):
+                allocator.free(slots[target_len - start :])
+                cursor.eager_kv_chunks[-1] = (start, slots[: target_len - start])
+        cursor.seq_len = target_len
+        if cursor.request is not None:
+            cursor.request.kv_committed_len = target_len
+            cursor.request.kv_allocated_len = target_len
+            cursor.request.already_computed = target_len
+
     def initialize_root(
         self,
         *,
@@ -354,6 +416,34 @@ class BranchManager:
 
         return node
 
+    def reparent_branch(self, branch_id: int, parent_branch_id: int) -> None:
+        """Reattach a live speculative lane to an equivalent committed prefix.
+
+        Existing child-owned cursors remain intact. Any cursor not yet created
+        will fork from the new parent, so callers must prove that its timelines
+        contain the same committed token prefix before reparenting.
+        """
+        node = self._branch_nodes.get(branch_id)
+        parent = self._branch_nodes.get(parent_branch_id)
+        if node is None or parent is None:
+            raise RuntimeError(
+                f"cannot reparent branch {branch_id} to unavailable branch "
+                f"{parent_branch_id}"
+            )
+        ancestor: _BranchNode | None = parent
+        while ancestor is not None:
+            if ancestor is node:
+                raise ValueError("branch reparenting would create an ancestry cycle")
+            ancestor = ancestor.parent
+
+        old_parent = node.parent
+        if old_parent is parent:
+            return
+        if old_parent is not None:
+            old_parent.child_count -= 1
+        parent.child_count += 1
+        node.parent = parent
+
     def get_or_create_cursors(
         self,
         role: TimelineRole,
@@ -380,6 +470,12 @@ class BranchManager:
 
             if cursor is None:
                 parent_cursors: dict[int, TimelineCursor] = getattr(node.parent, cursor_field)
+                if stage_id not in parent_cursors:
+                    raise RuntimeError(
+                        f"missing {role} stage {stage_id} for branch {branch_id} "
+                        f"(parent {parent_branch_id}, available parent stages "
+                        f"{tuple(parent_cursors)})"
+                    )
                 cursor = self._timeline_manager.fork(parent_cursors[stage_id])
                 branch_cursors[stage_id] = cursor
 
@@ -480,3 +576,18 @@ class BranchManager:
             self._detach_from_unused_parent(node)
         if not self._branch_nodes:
             self._timeline_manager.finish_request()
+
+    def discard_branches(self, branch_ids: Sequence[int]) -> None:
+        """Discard temporary branches in leaf-to-root order.
+
+        Used by the staged Raven q1-tree reference path after selected KV slots
+        have been transferred to the real root timeline. Callers must pass
+        descendants before ancestors and must remove transferred slots from
+        the temporary cursors first.
+        """
+        for branch_id in branch_ids:
+            node = self._branch_nodes.get(branch_id)
+            if node is None:
+                continue
+            node.is_live = False
+            self._release_unused_branch(node)

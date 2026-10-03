@@ -22,6 +22,7 @@ from .contracts import (
 )
 from .ouro import build_ouro, map_ouro_weight
 from .raven import build_raven, map_raven_weight
+from .raven_ops import HuginnRotaryEmbedding
 
 
 logger = logging.getLogger(__name__)
@@ -69,6 +70,10 @@ class RecurrentServingModel(nn.Module):
         else:
             raise ValueError(f"unsupported recurrent model family: {self.spec.family}")
         (self.pre_executor, self.recurrent_executor, self.post_executor) = executors
+        # These are inference-only modules. Torch fallbacks (Huginn's FP32
+        # norm/RoPE and Q/K bias) must not build autograd chains during graph
+        # warmup/capture, which runs outside the scheduler's inference context.
+        self.requires_grad_(False)
 
         # Keep references so the runtime can inspect or renumber native attention.
         self.attention_layers: dict[str, tuple[RadixAttention, ...]] = {
@@ -148,16 +153,26 @@ class RecurrentServingModel(nn.Module):
         """Load checkpoint (name, tensor) pairs into the model parameters.
 
         Map names before loading, including packed shards and shared weights.
-        Report checkpoint tensors that cannot be matched; this does not check
-        whether every model parameter was present in the checkpoint iterable.
+        Raven defaults to strict trained-parameter coverage in both directions;
+        only known derived RoPE buffers may be ignored. Ouro retains the
+        existing optional strict behavior.
         Parameter-specific loader errors propagate to the caller.
         """
         # Keep both embedding and LM-head names when they share a parameter.
         # This preserves aliases, not separate copies of the weight tensor.
         params = dict(self.named_parameters(remove_duplicate=False))
         unmatched: list[str] = []
+        loaded_parameters: set[int] = set()
 
         for name, weight in weights:
+            if self.spec.family == "raven" and name == "freqs_cis":
+                # Huginn's saved FP32 table is part of the released numerical
+                # path. Recomputing trig on CPU vs GPU changes some rotated
+                # BF16 values, despite mathematical equivalence.
+                for module in self.modules():
+                    if isinstance(module, HuginnRotaryEmbedding):
+                        module.load_released_frequencies(weight)
+                continue
             if self.spec.family == "raven":
                 target, shard_id = map_raven_weight(name, self.spec.block_layout)
             elif self.spec.family == "ouro":
@@ -167,6 +182,8 @@ class RecurrentServingModel(nn.Module):
 
             parameter = params.get(target) if target is not None else None
             if parameter is None:
+                if self.spec.family == "raven" and name.endswith("rotary_emb.inv_freq"):
+                    continue  # Derived, non-trained RoPE buffers.
                 unmatched.append(name)
                 continue
 
@@ -176,13 +193,21 @@ class RecurrentServingModel(nn.Module):
                 loader(parameter, weight)
             else:
                 loader(parameter, weight, shard_id)
+            loaded_parameters.add(id(parameter))
+
+        strict = getattr(self.config, "strict_recurrent_weights", self.spec.family == "raven")
+        if strict:
+            missing = [name for name, parameter in self.named_parameters()
+                       if id(parameter) not in loaded_parameters]
+            if missing:
+                raise ValueError(f"missing recurrent model parameters: {missing[:12]}")
 
         if unmatched:
             message = (
                 f"{len(unmatched)} recurrent checkpoint tensors were not matched; "
                 f"first entries: {unmatched[:8]}"
             )
-            if getattr(self.config, "strict_recurrent_weights", False):
+            if strict:
                 raise ValueError(message)
             logger.warning(message)
 

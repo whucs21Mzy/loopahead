@@ -1,6 +1,11 @@
 """Native SGLang modeling and weight mapping for Ouro checkpoints."""
 
+import os
+from types import MethodType
+
+import torch
 from torch import nn
+from torch.nn import functional as F
 
 from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.layers.linear import ReplicatedLinear
@@ -32,6 +37,34 @@ _OURO_NORM_MAPPER = WeightsMapper(
         ".post_attention_layernorm_2.": ".post_feedforward_layernorm.",
     }
 )
+
+
+def _use_fixed_projection_width(module: nn.Module, width: int) -> None:
+    """Make one projection use the same GEMM shape for 1..width rows.
+
+    This is an opt-in numerical-parity experiment. Padding changes only the
+    number of independent GEMM rows, and the original projection still owns
+    its parameters and weight-loader names.
+    """
+    original_forward = module.forward
+
+    def fixed_width_forward(self, hidden: torch.Tensor, *args, **kwargs):
+        if hidden.ndim != 2 or hidden.shape[0] >= width:
+            return original_forward(hidden, *args, **kwargs)
+        rows = hidden.shape[0]
+        padded = F.pad(hidden, (0, 0, 0, width - rows))
+        result = original_forward(padded, *args, **kwargs)
+        if isinstance(result, tuple):
+            return tuple(
+                value[:rows]
+                if isinstance(value, torch.Tensor)
+                and value.ndim > 1 and value.shape[0] == width
+                else value
+                for value in result
+            )
+        return result[:rows]
+
+    module.forward = MethodType(fixed_width_forward, module)
 
 
 class OuroDecoderLayer(Gemma2DecoderLayer):
@@ -74,6 +107,32 @@ class OuroDecoderLayer(Gemma2DecoderLayer):
         self.post_feedforward_layernorm = RMSNorm(
             config.hidden_size, eps=config.rms_norm_eps
         )
+        fixed_width = int(os.environ.get("LOOPSPEC_FIXED_PROJECTION_WIDTH", "0"))
+        stable_projection = os.environ.get("LOOPSPEC_STABLE_PROJECTION") == "1"
+        stable_projection_kind = os.environ.get(
+            "LOOPSPEC_STABLE_PROJECTION_KIND", "both"
+        )
+        if fixed_width and stable_projection:
+            raise ValueError(
+                "LOOPSPEC_STABLE_PROJECTION and LOOPSPEC_FIXED_PROJECTION_WIDTH "
+                "are mutually exclusive numerical experiments"
+            )
+        if fixed_width:
+            if fixed_width < 1:
+                raise ValueError("LOOPSPEC_FIXED_PROJECTION_WIDTH must be positive")
+            _use_fixed_projection_width(self.self_attn.o_proj, fixed_width)
+            _use_fixed_projection_width(self.mlp.down_proj, fixed_width)
+        if stable_projection:
+            from .stable_projection import use_stable_projection
+
+            if stable_projection_kind not in ("both", "o_proj", "down_proj"):
+                raise ValueError(
+                    "LOOPSPEC_STABLE_PROJECTION_KIND must be both, o_proj, or down_proj"
+                )
+            if stable_projection_kind in ("both", "o_proj"):
+                use_stable_projection(self.self_attn.o_proj)
+            if stable_projection_kind in ("both", "down_proj"):
+                use_stable_projection(self.mlp.down_proj)
 
     def forward(self, positions, hidden_states, forward_batch):
         hidden_states, residual = Gemma2DecoderLayer.forward(

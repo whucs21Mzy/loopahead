@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import argparse
+import copy
 import contextvars
 import json
+import logging
 import sys
 import threading
 from collections.abc import Mapping, Sequence
@@ -19,6 +21,7 @@ _current_contexts: contextvars.ContextVar[list[Any] | None] = (
     contextvars.ContextVar("pipelined_lm_eval_contexts", default=None)
 )
 _write_lock = threading.Lock()
+_logger = logging.getLogger(__name__)
 
 
 def install_config_independent_tokenizer_loading() -> None:
@@ -48,6 +51,45 @@ def install_enable_thinking_support(enable_thinking: bool) -> None:
         )
 
     TemplateAPI.apply_chat_template = apply_chat_template
+
+
+def install_sglang_sync_request_timeout() -> None:
+    """Honor lm-eval's timeout for its synchronous SGLang generate path.
+
+    Upstream TemplateAPI.model_call omits the ``timeout`` argument to
+    requests.post, even though the asynchronous path already enforces it.
+    A lost response otherwise stalls the entire serial benchmark indefinitely.
+    The caller's existing tenacity wrapper retries timed-out requests.
+    """
+    import requests
+    from lm_eval.models.sglang_generate_API import SGLANGGENERATEAPI
+
+    def model_call(self, messages, *, generate=True, gen_kwargs=None, **kwargs):
+        try:
+            response = requests.post(
+                self.base_url,
+                json=self._create_payload(
+                    self.create_message(messages),
+                    generate=generate,
+                    gen_kwargs=copy.deepcopy(gen_kwargs),
+                    seed=self._seed,
+                    eos=self.eos_string,
+                    **kwargs,
+                ),
+                headers=self.header,
+                verify=self.verify_certificate,
+                timeout=self.timeout,
+            )
+        except requests.Timeout:
+            _logger.warning(
+                "SGLang request timed out after %s seconds; lm-eval will retry if configured",
+                self.timeout,
+            )
+            raise
+        response.raise_for_status()
+        return response.json()
+
+    SGLANGGENERATEAPI.model_call = model_call
 
 
 def _build_generation_record(
@@ -145,6 +187,7 @@ def main() -> None:
 
     install_config_independent_tokenizer_loading()
     install_enable_thinking_support(arguments.enable_thinking)
+    install_sglang_sync_request_timeout()
     if arguments.trace_path is not None:
         install_token_trace(arguments.trace_path)
 

@@ -2,6 +2,8 @@
 
 from dataclasses import dataclass
 from typing import Any
+import json
+from pathlib import Path
 
 import torch
 
@@ -29,13 +31,45 @@ class RecurrentModelSpec:
     """Construction-time description of a recurrent checkpoint."""
 
     family: str  # "raven" or "ouro"; selects the model builder.
-    block_layout: str | None = None  # Raven: "raven_pre" / "olmo_post".
+    block_layout: str | None = None
+
+
+def raven_checkpoint_layout(config: Any) -> str:
+    """Select blocks from explicit metadata or checkpoint keys, never head size."""
+    explicit = getattr(config, "raven_block_layout", None)
+    if explicit is not None:
+        if explicit not in {"raven_sandwich", "raven_pre", "olmo_post"}:
+            raise ValueError(f"unsupported Raven block layout: {explicit}")
+        return explicit
+    path = Path(getattr(config, "_name_or_path", "") or ".")
+    index = path / "model.safetensors.index.json"
+    keys = None
+    if index.is_file():
+        keys = json.loads(index.read_text())["weight_map"].keys()
+    elif (path / "model.safetensors").is_file():
+        from safetensors import safe_open
+        with safe_open(path / "model.safetensors", framework="pt", device="cpu") as handle:
+            keys = handle.keys()
+    if keys is not None:
+        keys = set(keys)
+        if any(".norm_3.weight" in name for name in keys):
+            if not any(".norm_4.weight" in name for name in keys):
+                raise ValueError("incomplete Raven SandwichBlock normalization weights")
+            return "raven_sandwich"
+        if any(".attn.q_norm.weight" in name for name in keys):
+            return "olmo_post"
+        return "raven_pre"
+    # Original Huginn explicitly enables trained Q/K bias. Other checkpoint
+    # variants should supply a local checkpoint or explicit layout metadata.
+    if getattr(config, "qk_bias", False):
+        return "raven_sandwich"
+    raise ValueError("Raven requires checkpoint keys or explicit raven_block_layout")
 
 
 def build_recurrent_spec(config: Any) -> RecurrentModelSpec:
     """Return the model family and Raven decoder layout from an HF config.
 
-    Reads model_type and, for Raven, head_dim. Ouro has no layout variant.
+    Reads model_type and Raven checkpoint structure. Ouro has no layout variant.
     Raises ValueError for an unsupported model_type.
     """
     if config.model_type == "ouro":
@@ -44,18 +78,7 @@ def build_recurrent_spec(config: Any) -> RecurrentModelSpec:
         raise ValueError(
             f"unsupported recurrent model type: {config.model_type}"
         )
-    # TODO: Replace this checkpoint-specific heuristic with explicit layout
-    # metadata. The released Raven configs call both the Llama pre-norm and
-    # OLMo2 post-norm implementations "SandwichBlock" and do not identify
-    # which implementation they contain; head_dim only happens to distinguish
-    # the currently supported checkpoints.
-    # "olmo_post": OLMo2-based Raven; normalize attention/MLP outputs before
-    # adding each residual: x = x + norm_1(attn(x)); x = x + norm_2(mlp(x)).
-    # "raven_pre": Llama/TinyLlama-based Raven; normalize attention/MLP inputs:
-    # x = x + attn(norm_1(x)); x = x + mlp(norm_2(x)).
-    # Here pre/post describes norm placement within a block, not executor roles.
-    layout = "olmo_post" if config.head_dim == 128 else "raven_pre"
-    return RecurrentModelSpec("raven", layout)
+    return RecurrentModelSpec("raven", raven_checkpoint_layout(config))
 
 
 def recurrence_count(config: Any) -> int:

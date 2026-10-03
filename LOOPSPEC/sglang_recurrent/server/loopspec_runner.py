@@ -7,6 +7,7 @@ loop, request handling, and tokenizer special-token alignment afterward.
 
 import copy
 import json
+import os
 from functools import partial
 from types import MethodType
 from typing import Any
@@ -21,6 +22,8 @@ from sglang.srt.model_executor.runner import (
     decode_cuda_graph_runner as decode_graph_module,
 )
 from sglang.srt.model_executor.runner.eager_runner import EagerRunner
+from sglang.srt.layers.rotary_embedding.base import RotaryEmbedding
+from sglang.srt.layers.activation import SiluAndMul
 from sglang.srt.utils import set_random_seed
 from sglang.srt.utils.hf_transformers import get_config
 
@@ -30,10 +33,33 @@ from ..loopspec.pipeline import PipelineSchedule
 from ..loopspec.sampling.sampler import CategoricalSampler
 
 
+def _native_rope_dispatch(instance: RotaryEmbedding):
+    """Avoid SGLang's runtime-compiled CUDA RoPE kernel on legacy toolchains.
+
+    SGLang 0.5.14's fused CUDA RoPE JIT emits ``-std=c++20``.  Some serving
+    hosts (including the CUDA 11.5 host used for the reproduction scripts)
+    cannot compile that flag even though their NVIDIA driver can run the
+    installed PyTorch CUDA runtime.  Selecting the existing native PyTorch
+    implementation at model construction time preserves RoPE semantics and
+    lets the model run without modifying the host CUDA installation.
+
+    This is deliberately opt-in: the fused kernel remains the default on
+    modern toolchains.  Existing instances retain their bound dispatch method
+    after the temporary class patch is restored.
+    """
+    return instance.forward_native
+
+
+def _native_silu_dispatch(instance: SiluAndMul):
+    """Select the existing PyTorch SiLU-Gated MLP implementation."""
+    return instance.forward_native
+
+
 def _graph_configuration(
     stages: int,
     step_size: int,
     second_step: int | None,
+    branch_width: int = 1,
 ) -> tuple[PipelineSchedule, dict[str, list[int]], list[int], int]:
     """Return (schedule, role graph sizes, union graph sizes, request capacity).
 
@@ -42,10 +68,23 @@ def _graph_configuration(
     PipelineSchedule validates these values and bounds live pipeline rows.
     Graph sizes count internal rows, not independent user requests.
     """
-    schedule = PipelineSchedule(stages, step_size, second_step)
+    from ..loopspec.ordinary_causal import ordinary_causal_enabled, ordinary_causal_option
+    wide = ordinary_causal_enabled()
+    default_capacity = '0'
+    if os.environ.get('LOOPSPEC_OURO_ORDINARY_CAUSAL_WIDE', '0') == '1':
+        birth_bound = sum(PipelineSchedule(stages, step_size, second_step, branch_width).row_birth_sizes)
+        default_capacity = str(max(64, birth_bound))
+    capacity = int(ordinary_causal_option('ROWS', default_capacity))
+    if capacity < 0 or (capacity and not wide):
+        raise ValueError('ordinary causal row capacity requires causal-wide mode')
+    schedule = PipelineSchedule(stages, step_size, second_step, branch_width, capacity or None)
 
     # Each pre/recurrent/post role can see a different number of active rows.
     role_batch_sizes = schedule.role_batch_sizes()
+    if wide:
+        # Multiple same-stage q1-cache lanes can reach q2/final together.
+        role_batch_sizes['pre'] = list(range(1, schedule.max_rows + 1))
+        role_batch_sizes['post'] = list(range(1, schedule.max_rows + 1))
     # SGLang first allocates shared graph buffers for the union of all sizes;
     # RecurrentCudaGraphRunner then captures only the sizes each role needs.
     graph_batch_sizes = {size for sizes in role_batch_sizes.values() for size in sizes}
@@ -54,7 +93,31 @@ def _graph_configuration(
     # The model is not loaded yet; conservatively include pre/post attention.
     # This is request-row capacity, separate from graph lanes and KV tokens.
     max_requests = schedule.request_pool_capacity()
+    if wide:
+        max_requests = max(max_requests, (schedule.max_rows * 2 + 1) * (stages + 4))
     return schedule, role_batch_sizes, graph_batch_sizes, max_requests
+
+
+def _pipeline_branch_width(config, server_args) -> int:
+    """Return the maximum number of q1-created live children per lane.
+
+    Ouro's fused q1 tree can materialize alternative child branches, so its
+    graph schedule reserves width two. Raven's current staged reference walks
+    only the selected greedy path and never launches tree siblings; counting
+    those siblings would inflate captured batch sizes beyond Raven's KV-backed
+    request capacity without representing real live lanes.
+    """
+    if (
+        getattr(config, "model_type", None) == "huginn_raven"
+        and getattr(server_args, "echo_q1_tree_nodes", 0)
+    ):
+        return 1
+    if (
+        getattr(server_args, "echo_q1_graph_prefetch", False)
+        or getattr(server_args, "echo_q1_tree_nodes", 0)
+    ):
+        return 2
+    return getattr(server_args, "echo_chain_branches", 1)
 
 
 def _install_eager_recurrent_state_bridge(runner: ModelRunner) -> None:
@@ -81,7 +144,7 @@ def _install_eager_recurrent_state_bridge(runner: ModelRunner) -> None:
         """
         loaded = original_load_batch(forward_batch, pp_proxy_tensors=pp_proxy_tensors, **kwargs)
         # Preserve references, including the injected tensor; do not clone it.
-        for name in ("recurrent_role", "injected"):
+        for name in ("recurrent_role", "injected", "loopspec_all_logits"):
             if hasattr(forward_batch, name):
                 setattr(loaded, name, getattr(forward_batch, name))
         return loaded
@@ -129,29 +192,48 @@ def make_loopspec_runner(
     sampling buffers. The caller applies family-specific tokenizer fixes.
     """
     config = _load_loopspec_config(server_args)
+    from ..loopspec.ordinary_causal import configure_ouro_causal_defaults
+    configure_ouro_causal_defaults(config, server_args)
     stages = recurrence_count(config)
     schedule, role_sizes, graph_sizes, max_requests = _graph_configuration(
         stages,
         server_args.recurrent_step_size,
         server_args.recurrent_second_step,
+        _pipeline_branch_width(config, server_args),
     )
 
     # Graph configuration is nested and mutable. Keep the scheduler's public
     # settings, especially its external one-request limit, unchanged.
     runner_args = copy.deepcopy(server_args)
+    runner_args.loopspec_stages = stages
     runner_args.recurrent_role_batch_sizes = role_sizes
     # Prefill executes eagerly; decode replays exact-width full CUDA graphs.
     runner_args.cuda_graph_config.prefill.backend = Backend.DISABLED
-    runner_args.cuda_graph_config.decode.backend = Backend.FULL
-    runner_args.cuda_graph_config.decode.bs = graph_sizes
-    runner_args.cuda_graph_config.decode.max_bs = schedule.max_rows
+    if getattr(server_args, "echo_q1_block_size", 0):
+        # The block path exclusively uses eager EXTEND; capturing decode graphs
+        # would consume memory and initialize kernels that it never calls.
+        runner_args.cuda_graph_config.decode.backend = Backend.DISABLED
+    else:
+        runner_args.cuda_graph_config.decode.backend = Backend.FULL
+        runner_args.cuda_graph_config.decode.bs = graph_sizes
+        runner_args.cuda_graph_config.decode.max_bs = schedule.max_rows
     # This is internal branch/request-row capacity, not external concurrency.
     runner_args.max_running_requests = max_requests
+
+    if os.environ.get("LOOPSPEC_DISABLE_JIT_KVCACHE") == "1":
+        # Some CUDA-13 / TileLang builds abort the process (rather than raise)
+        # while compiling SGLang's optional KV-store kernel. Its standard
+        # tensor-indexed fallback preserves semantics for diagnostic runs.
+        from sglang.srt.mem_cache import memory_pool
+
+        memory_pool.can_use_store_cache = lambda _row_bytes: False
 
     # Temporarily replace the classes/functions used by the upstream loader.
     # These are process-local module globals, not changes to SGLang on disk.
     original_graph_runner = decode_graph_module.DecodeCudaGraphRunner
     original_tokenizer_loader = one_batch.get_tokenizer
+    original_rope_dispatch = RotaryEmbedding.dispatch_forward
+    original_silu_dispatch = SiluAndMul.dispatch_forward
     # bench_one_batch.load_model does not forward revision/backend itself.
     patched_tokenizer_loader = partial(
         original_tokenizer_loader,
@@ -160,6 +242,13 @@ def make_loopspec_runner(
     )
     decode_graph_module.DecodeCudaGraphRunner = RecurrentCudaGraphRunner
     one_batch.get_tokenizer = patched_tokenizer_loader
+    use_native_rope = os.environ.get("LOOPSPEC_FORCE_NATIVE_ROPE") == "1"
+    if use_native_rope:
+        # This affects only RotaryEmbedding instances constructed by load_model.
+        # Restore the class immediately afterward so future model loads retain
+        # SGLang's normal dispatch unless they opt in as well.
+        RotaryEmbedding.dispatch_forward = _native_rope_dispatch
+        SiluAndMul.dispatch_forward = _native_silu_dispatch
 
     try:
         # Loads weights, allocates pools, captures model graphs, and creates
@@ -175,6 +264,67 @@ def make_loopspec_runner(
         runner.pipeline_schedule = schedule
         runner.echo_ngram = getattr(server_args, "echo_ngram", None)
         runner.echo_max_breadth = getattr(server_args, "echo_max_breadth", 8)
+        runner.echo_chain_depth = getattr(server_args, "echo_chain_depth", 0)
+        runner.echo_q1_block_size = getattr(server_args, "echo_q1_block_size", 0)
+        runner.echo_q1_graph_prefetch = getattr(server_args, "echo_q1_graph_prefetch", False)
+        runner.echo_q1_tree_nodes = getattr(server_args, "echo_q1_tree_nodes", 0)
+        runner.echo_q1_tree_adaptive_budget = getattr(
+            server_args, "echo_q1_tree_adaptive_budget", False
+        )
+        runner.echo_q1_tree_target_logits = getattr(
+            server_args, "echo_q1_tree_target_logits", False
+        )
+        runner.echo_q1_tree_depth = getattr(server_args, "echo_q1_tree_depth", 3)
+        runner.echo_q1_tree_min_mean_accepted = getattr(
+            server_args, "echo_q1_tree_min_mean_accepted", 2.0
+        )
+        runner.echo_q1_tree_min_history_support = getattr(
+            server_args, "echo_q1_tree_min_history_support", 1
+        )
+        runner.echo_q1_tree_warmup_tokens = getattr(
+            server_args, "echo_q1_tree_warmup_tokens", 0
+        )
+        runner.echo_q1_block_consume = getattr(server_args, "echo_q1_block_consume", False)
+        runner.echo_q1_block_commit = getattr(server_args, "echo_q1_block_commit", False)
+        runner.echo_q1_block_bonus_prefetch = getattr(
+            server_args, "echo_q1_block_bonus_prefetch", False
+        )
+        runner.echo_q1_block_bonus_q2_overlap = getattr(
+            server_args, "echo_q1_block_bonus_q2_overlap", False
+        )
+        runner.echo_q1_block_bonus_wavefront = getattr(
+            server_args, "echo_q1_block_bonus_wavefront", False
+        )
+        runner.echo_q1_block_bonus_tree_cache = getattr(
+            server_args, "echo_q1_block_bonus_tree_cache", False
+        )
+        runner.echo_q1_block_min_tokens = getattr(
+            server_args, "echo_q1_block_min_tokens", None
+        )
+        runner.echo_q1_block_min_acceptance_ratio = getattr(
+            server_args, "echo_q1_block_min_acceptance_ratio", 0.75
+        )
+        runner.echo_q1_tree_early_launch = getattr(
+            server_args, "echo_q1_tree_early_launch", False
+        )
+        runner.echo_q1_tree_static_memory = getattr(
+            server_args, "echo_q1_tree_static_memory", False
+        )
+        runner.echo_q1_tree_history_only = getattr(
+            server_args, "echo_q1_tree_history_only", False
+        )
+        runner.echo_q1_tree_committed_logits_only = getattr(
+            server_args, "echo_q1_tree_committed_logits_only", False
+        )
+        runner.echo_q2_tree_prefetch = getattr(
+            server_args, "echo_q2_tree_prefetch", False
+        )
+        runner.echo_chain_logit_gap = getattr(server_args, "echo_chain_logit_gap", 1.0)
+        runner.echo_history_min_support = getattr(server_args, "echo_history_min_support", 1)
+        runner.echo_history_min_agreement = getattr(server_args, "echo_history_min_agreement", 0.0)
+        runner.echo_history_logit_gap = getattr(server_args, "echo_history_logit_gap", None)
+        runner.echo_bonus_logit_gap = getattr(server_args, "echo_bonus_logit_gap", None)
+        runner.echo_chain_branches = getattr(server_args, "echo_chain_branches", 1)
 
         # Prepare sampling too, even if the first request will be greedy.
         # Capacity follows internal live rows, not HTTP request concurrency.
@@ -195,3 +345,5 @@ def make_loopspec_runner(
         # Restore both globals after success or any loading/warmup failure.
         decode_graph_module.DecodeCudaGraphRunner = original_graph_runner
         one_batch.get_tokenizer = original_tokenizer_loader
+        RotaryEmbedding.dispatch_forward = original_rope_dispatch
+        SiluAndMul.dispatch_forward = original_silu_dispatch

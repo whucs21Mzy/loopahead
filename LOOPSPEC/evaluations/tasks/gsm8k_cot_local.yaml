@@ -1,0 +1,8 @@
+include: ../../.venv/lib/python3.11/site-packages/lm_eval/tasks/gsm8k/gsm8k-cot.yaml
+task: gsm8k_cot_local
+dataset_path: arrow
+dataset_name: main
+dataset_kwargs:
+  data_files:
+    train: results/gsm8k_full_native_vs_q1tree32d6_gate4_20260926_gpu9/hf_datasets_cache/gsm8k/main/0.0.0/740312add88f781978c0658806c59bc2815b9866/gsm8k-train.arrow
+    test: results/gsm8k_full_native_vs_q1tree32d6_gate4_20260926_gpu9/hf_datasets_cache/gsm8k/main/0.0.0/740312add88f781978c0658806c59bc2815b9866/gsm8k-test.arrow

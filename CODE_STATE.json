@@ -1,0 +1,21 @@
+{
+  "captured_at": "2026-10-03T11:22:49.202342+08:00",
+  "local_snapshot": "/data/mazy/ECHO_loopspec/snapshots/echo_loopspec_20261003_1120",
+  "source_code_manifest_sha256": "cecb28ea373483c74c272f9de1b963bb7905b881a18111034703b97ba8de61f7",
+  "source_file_count": 419,
+  "source_bytes": 5614575,
+  "includes_uncommitted_and_untracked_code": true,
+  "source_base_commits": {
+    "ECHO": "d28421712f3f4fc7781338cd67ac6f50e37c349b",
+    "LOOPSPEC": "114d4a9a03590e203eb014a08882309b53df7001"
+  },
+  "default_status": "Ouro ordinary causal scheduling enabled in supported configurations; joined core opt-in; IO/packing optimizations off; fixed tree capture widths unchanged",
+  "excluded_from_sync": [
+    "models and weights",
+    "Python/uv environments and caches",
+    "compiled extensions",
+    "generated experiment results",
+    "snapshot archives"
+  ],
+  "existing_repository_datasets": "Preserved unchanged; not included in the local code-only snapshot."
+}

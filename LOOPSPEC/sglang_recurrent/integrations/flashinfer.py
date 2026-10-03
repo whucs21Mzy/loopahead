@@ -1,6 +1,7 @@
 """Use FlashInfer TinyGEMM whenever a recurrent linear call supports it."""
 
 import logging
+import os
 
 import torch
 
@@ -95,6 +96,19 @@ def install_linear_backend(
     The "torch" status means SGLang's existing backend is retained.
     """
     global _installed, _tinygemm_bf16
+
+    # Both baseline and speculative schedulers call this hook before loading
+    # ModelRunner. Keep the optional canonical GEMM target identical in both.
+    if os.environ.get("LOOPSPEC_RAVEN_SMALL_INVARIANT_GEMM", "0") == "1":
+        from ..modeling.invariant_gemm import install_small_invariant_gemm
+        install_small_invariant_gemm()
+        logger.info("Enabled fixed M=16 launch for deterministic BF16 small GEMM")
+        # TinyGEMM dispatches outside aten::mm and would bypass the canonical
+        # target on newer GPUs. Keep this opt-in comparison coherent there too.
+        return {
+            "active": "torch",
+            "reason": "canonical batch-invariant GEMM requested; TinyGEMM bypass disabled",
+        }
 
     if _installed:
         return {

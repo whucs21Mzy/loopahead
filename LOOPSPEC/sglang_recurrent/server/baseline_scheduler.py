@@ -1,5 +1,6 @@
 """Add request-level decode metrics to SGLang's standard scheduler."""
 
+import os
 import time
 from collections.abc import Callable
 from multiprocessing.connection import Connection
@@ -15,6 +16,16 @@ from ..integrations.sglang import (
     use_recurrent_tokenizer_special_tokens,
 )
 from .metrics import log_decode_metrics
+
+
+def _native_rope_dispatch(instance: Any) -> Any:
+    """Select SGLang's PyTorch RoPE fallback for older nvcc toolchains."""
+    return instance.forward_native
+
+
+def _native_silu_dispatch(instance: Any) -> Any:
+    """Select SGLang's PyTorch gated-MLP fallback for older nvcc toolchains."""
+    return instance.forward_native
 
 
 # SGLang-owned objects use Any to preserve the deferred scheduler import below.
@@ -131,15 +142,44 @@ def run_recurrent_scheduler_process(
         use_recurrent_tokenizer_special_tokens,
     )
 
-    return scheduler_module.run_scheduler_process(
-        server_args,
-        port_args,
-        gpu_id,
-        tp_rank,
-        attn_cp_rank,
-        moe_dp_rank,
-        moe_ep_rank,
-        pp_rank,
-        dp_rank,
-        pipe_writer,
-    )
+    if os.environ.get("LOOPSPEC_FORCE_NATIVE_ROPE") == "1":
+        # Match LoopSpec's compiler-independent path on hosts whose nvcc cannot
+        # build SGLang's fused RoPE JIT (the server still uses SGLang's standard
+        # recurrent scheduler and model runner).
+        from sglang.srt.layers.activation import SiluAndMul
+        from sglang.srt.layers.rotary_embedding.base import RotaryEmbedding
+        from sglang.srt.mem_cache import memory_pool
+        from sglang.srt.model_executor import forward_batch_info
+
+        original_rope_dispatch = RotaryEmbedding.dispatch_forward
+        original_silu_dispatch = SiluAndMul.dispatch_forward
+        original_clamp_position = forward_batch_info.clamp_position
+        original_store_cache = memory_pool.can_use_store_cache
+        RotaryEmbedding.dispatch_forward = _native_rope_dispatch
+        SiluAndMul.dispatch_forward = _native_silu_dispatch
+        forward_batch_info.clamp_position = forward_batch_info._clamp_position_native
+        if os.environ.get("LOOPSPEC_DISABLE_JIT_KVCACHE") == "1":
+            memory_pool.can_use_store_cache = lambda _row_bytes: False
+    else:
+        original_rope_dispatch = original_silu_dispatch = None
+        original_clamp_position = original_store_cache = None
+
+    try:
+        return scheduler_module.run_scheduler_process(
+            server_args,
+            port_args,
+            gpu_id,
+            tp_rank,
+            attn_cp_rank,
+            moe_dp_rank,
+            moe_ep_rank,
+            pp_rank,
+            dp_rank,
+            pipe_writer,
+        )
+    finally:
+        if original_rope_dispatch is not None:
+            RotaryEmbedding.dispatch_forward = original_rope_dispatch
+            SiluAndMul.dispatch_forward = original_silu_dispatch
+            forward_batch_info.clamp_position = original_clamp_position
+            memory_pool.can_use_store_cache = original_store_cache

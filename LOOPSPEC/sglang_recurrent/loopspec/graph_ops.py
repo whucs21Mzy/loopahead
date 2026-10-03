@@ -218,6 +218,49 @@ def _update_request_mapping_kernel(
     )
 
 
+@triton.jit
+def _update_causal_request_mapping_kernel(mapping, destinations, sources, lengths,
+        positions, slots, stride: tl.constexpr, width: tl.constexpr, block_size: tl.constexpr):
+    row = tl.program_id(0)
+    block = tl.program_id(1)
+    columns = block * block_size + tl.arange(0, block_size)
+    count = tl.load(lengths + row)
+    destination = tl.load(destinations + row)
+    source = tl.load(sources + row)
+    ancestor = row.to(tl.int64)
+    hops = 0
+    # All row links are CPU validated. Find a stable prefix not written by a
+    # same-batch ancestor CTA; its current slot is overlaid below instead.
+    while (source < 0) & (hops < width):
+        ancestor = -source - 1
+        source = tl.load(sources + ancestor)
+        hops += 1
+    base_position = tl.load(positions + ancestor)
+    values = tl.load(mapping + source * stride + columns,
+                     mask=(columns < count) & (columns < base_position), other=0)
+    source = tl.load(sources + row)
+    hops = 0
+    while (source < 0) & (hops < width):
+        ancestor = -source - 1
+        position = tl.load(positions + ancestor)
+        slot = tl.load(slots + ancestor).to(tl.int32)
+        values = tl.where(columns == position, slot, values)
+        source = tl.load(sources + ancestor)
+        hops += 1
+    tl.store(mapping + destination * stride + columns, values, mask=columns < count)
+    position = tl.load(positions + row)
+    slot = tl.load(slots + row).to(tl.int32)
+    tl.store(mapping + destination * stride + position + columns, slot,
+             mask=(count >= 0) & (block == 0) & (columns == 0))
+
+
+def update_causal_request_mapping(mapping, request_rows, source_rows, copy_lens, positions, out_cache_locs):
+    """Append same-stage causal ancestors using slot IDs, never K/V copying."""
+    _update_causal_request_mapping_kernel[(request_rows.shape[0], triton.cdiv(mapping.shape[1], 256))](
+        mapping, request_rows, source_rows, copy_lens, positions, out_cache_locs,
+        mapping.stride(0), request_rows.shape[0], 256)
+
+
 def update_request_mapping(
     mapping: Any,
     request_rows: Any,

@@ -3,6 +3,8 @@
 from copy import copy
 from math import isfinite
 from numbers import Real
+import os
+import logging
 
 import torch
 from torch import nn
@@ -19,6 +21,7 @@ from sglang.srt.models.utils import WeightsMapper
 from sglang.srt.utils import add_prefix
 
 from .components import PostExecutor, PreExecutor
+from .raven_ops import HuginnRotaryEmbedding
 
 
 _RAVEN_ROOT_MAPPER = WeightsMapper(
@@ -46,6 +49,7 @@ _RAVEN_COMPONENT_MAPPERS = {
         }
     )
     for layout, norm_replacements in {
+        "raven_sandwich": {},
         "raven_pre": {
             ".norm_1.": ".input_layernorm.",
             ".norm_2.": ".post_attention_layernorm.",
@@ -68,16 +72,64 @@ class MaterializedLlamaDecoderLayer(LlamaDecoderLayer):
         return hidden_states + residual
 
 
+class RavenSandwichDecoderLayer(LlamaDecoderLayer):
+    """Released Huginn's four-norm block, retaining native SGLang attention/KV."""
+
+    def __init__(self, config, **kwargs):
+        super().__init__(config=config, **kwargs)
+        del self.input_layernorm, self.post_attention_layernorm
+        for name in ("norm_1", "norm_2", "norm_3", "norm_4"):
+            setattr(self, name, RMSNorm(config.hidden_size, eps=config.rms_norm_eps,
+                                       cast_x_before_out_mul=True))
+            if os.environ.get('LOOPSPEC_RAVEN_FUSED_RMS', '0') == '1':
+                from .raven_norm import install_raven_rmsnorm
+                install_raven_rmsnorm(getattr(self, name))
+        # Released GatedMLP rounds SiLU to activation dtype before gate multiply.
+        # The fused SGLang operator uses a different rounding boundary.
+        self.mlp.act_fn._forward_method = self.mlp.act_fn.forward_native
+        attention = self.self_attn
+        attention.rotary_emb = HuginnRotaryEmbedding(
+            attention.head_dim, config.max_position_embeddings, config.rope_theta)
+        if config.qk_bias:
+            if attention.num_heads != attention.num_kv_heads:
+                raise ValueError("released Huginn Q/K bias requires equal Q/K head counts")
+            bias = nn.Parameter(torch.zeros(2, 1, attention.num_heads, attention.head_dim))
+            def load_bias(parameter, weight):
+                from sglang.srt.runtime_context import get_parallel
+                rank = get_parallel().tp_rank
+                heads = attention.num_heads
+                parameter.data.copy_(weight[:, :, rank * heads:(rank + 1) * heads])
+            bias.weight_loader = load_bias
+            attention.register_parameter("qk_bias", bias)
+
+    def forward(self, positions, hidden_states, forward_batch):
+        attention = self.self_attn
+        qkv, _ = attention.qkv_proj(self.norm_1(hidden_states))
+        q, k, v = qkv.split([attention.q_size, attention.kv_size, attention.kv_size], dim=-1)
+        q, k = attention.rotary_emb.forward_with_bias(
+            positions, q, k, getattr(attention, "qk_bias", None))
+        out, _ = attention.o_proj(attention.attn(q, k, v, forward_batch))
+        hidden_states = self.norm_2(hidden_states + out)
+        return self.norm_4(hidden_states + self.mlp(self.norm_3(hidden_states)))
+
+
 class RavenRecurrentExecutor(nn.Module):
     def __init__(self, adapter, blocks):
         super().__init__()
         self.adapter = adapter
         self.blocks = blocks
+        self.two_source_adapter = os.environ.get('LOOPSPEC_RAVEN_TWO_SOURCE_ADAPTER', '0') == '1'
+        self.two_source_adapter_checks = (
+            set() if os.environ.get('LOOPSPEC_RAVEN_TWO_SOURCE_ADAPTER_CHECK', '0') == '1' else None)
 
     def forward(self, state, forward_batch):
-        hidden, _ = self.adapter(
-            torch.cat((state.hidden, state.injected), dim=-1)
-        )
+        hidden = None
+        if self.two_source_adapter:
+            from .two_source_adapter import try_two_source_adapter
+            hidden = try_two_source_adapter(self.adapter, state.hidden, state.injected,
+                                            checked_shapes=self.two_source_adapter_checks)
+        if hidden is None:
+            hidden, _ = self.adapter(torch.cat((state.hidden, state.injected), dim=-1))
         for block in self.blocks:
             hidden = block(state.positions, hidden, forward_batch)
         state.hidden = hidden
@@ -105,6 +157,16 @@ def _raven_decoder_config(config, block_layout):
     native.rms_norm_eps = config.norm_eps
     native.hidden_act = "silu"
     native.attention_bias = bool(config.bias)
+    if block_layout == "raven_sandwich":
+        if config.bias or config.injection_type != "linear":
+            raise ValueError("unsupported Huginn bias/injection configuration")
+        parameters = dict(getattr(config, "rope_scaling", None) or {})
+        parameters.update(getattr(config, "rope_parameters", None) or {})
+        # SGLang/HF5 also exposes plain RoPE metadata through rope_scaling;
+        # presence of the dictionary alone does not imply actual scaling.
+        if parameters.get("rope_type", "default") != "default" or parameters.get("factor", 1) != 1:
+            raise ValueError("Huginn SandwichBlock requires its released unscaled adjacent-pair RoPE")
+        native.rope_is_neox_style = False
     if block_layout == "olmo_post":
         rope_parameters = dict(
             getattr(config, "rope_parameters", None) or {}
@@ -128,11 +190,9 @@ def _raven_decoder_config(config, block_layout):
 def build_raven(config, block_layout, quant_config, prefix):
     _validate_raven_serving_config(config)
     native = _raven_decoder_config(config, block_layout)
-    block_class = (
-        MaterializedLlamaDecoderLayer
-        if block_layout == "raven_pre"
-        else Olmo2DecoderLayer
-    )
+    block_class = {"raven_pre": MaterializedLlamaDecoderLayer,
+                   "raven_sandwich": RavenSandwichDecoderLayer,
+                   "olmo_post": Olmo2DecoderLayer}[block_layout]
 
     def blocks(count, name, layer_offset=0):
         return nn.ModuleList(
@@ -151,11 +211,19 @@ def build_raven(config, block_layout, quant_config, prefix):
         quant_config=quant_config,
         prefix=add_prefix("embed_tokens", prefix),
     )
+    seed_value = os.environ.get("LOOPSPEC_RAVEN_POSITION_SEED")
+    state_seed = int(seed_value) if seed_value is not None else None
+    if state_seed is not None:
+        logging.getLogger(__name__).warning(
+            "Raven diagnostic position-indexed initial-state seed=%s; "
+            "this is not the released global-RNG initialization policy", state_seed)
     pre = PreExecutor(
         embed_tokens,
         blocks(config.n_layers_in_prelude, "pre"),
         embed_scale=float(config.init_values["embed_scale"]),
         init_std=float(config.init_values["std"]),
+        initial_state_seed=state_seed,
+        initial_state_max_positions=config.max_position_embeddings,
     )
     recurrent = RavenRecurrentExecutor(
         ColumnParallelLinear(
@@ -177,7 +245,11 @@ def build_raven(config, block_layout, quant_config, prefix):
         "post",
         config.n_layers_in_prelude + config.n_layers_in_recurrent_block,
     )
-    final_norm = RMSNorm(config.hidden_size, eps=config.norm_eps)
+    final_norm = RMSNorm(config.hidden_size, eps=config.norm_eps,
+                         cast_x_before_out_mul=block_layout == "raven_sandwich")
+    if block_layout == 'raven_sandwich' and os.environ.get('LOOPSPEC_RAVEN_FUSED_RMS', '0') == '1':
+        from .raven_norm import install_raven_rmsnorm
+        install_raven_rmsnorm(final_norm)
     lm_head = ParallelLMHead(
         config.vocab_size,
         config.hidden_size,
@@ -186,7 +258,8 @@ def build_raven(config, block_layout, quant_config, prefix):
     )
     if config.tie_embeddings:
         lm_head.tie_weights(embed_tokens)
-    post = PostExecutor(post_blocks, final_norm, lm_head, config)
+    post = PostExecutor(post_blocks, final_norm, lm_head, config,
+                        normalize_before_blocks=block_layout == "raven_sandwich")
     return pre, recurrent, post
 
 
@@ -194,4 +267,7 @@ def map_raven_weight(name, block_layout):
     target = _RAVEN_ROOT_MAPPER.apply_list([name])[0]
     if target == name:
         return None, None
-    return _RAVEN_COMPONENT_MAPPERS[block_layout].apply_list([target])[0], None
+    target = _RAVEN_COMPONENT_MAPPERS[block_layout].apply_list([target])[0]
+    if block_layout == "raven_sandwich":
+        target = target.replace(".attn.qk_bias", ".self_attn.qk_bias")
+    return target, None
