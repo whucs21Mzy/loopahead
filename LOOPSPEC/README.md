@@ -58,6 +58,259 @@ For comparable latency measurements, keep `max_running_requests: 1` and `num_con
 
 ## Inference
 
+### Raven fusion: ordinary fallback continuation
+
+Compatible greedy Raven **ordinary causal q1-tree** runs now default to
+`LOOPSPEC_RAVEN_ORDINARY_REPAIR=top2_critical`, `SPAN=2` and
+`LOOPSPEC_RAVEN_ORDINARY_REPAIR_LEAVES=4`. Actual own-context q1 top-2
+prewarms bounded alternative inputs in the existing ordinary CUDA batches;
+q2/final selection retains their hidden/KV and progress. Ordered final
+verification remains mandatory. Plain LoopSpec, Ouro, sampling and private
+block paths do not implicitly enable this policy. Set the flag to `off` for
+a matched ablation; explicitly enabling it on an unsupported path fails.
+
+The selective default uses `LOOPSPEC_RAVEN_ORDINARY_REPAIR_MIN_GAIN=0.025`
+when q2 is present, or `0.10` with no q2. These measured defaults can all be
+overridden explicitly. A one-row budget automatically defaults to `SPAN=1`.
+Explicit `REPAIR=top2` retains the old `SPAN=1`, four-row policy. Its experimental
+`SPAN=2` reserves part of the same dormant-row budget for a narrow successor
+from each alternative's **actual q1 readout**, not an automaton guess. It is
+not a proven speedup or a bypass of parent final verification. Compare
+different second proposal depths with
+`scripts/benchmark_ordinary_fallback.py --q2-depth 0|16|24`; every job retains
+fresh same-card controls, normal EOS, full output IDs and row/core counters.
+
+The default `LOOPSPEC_RAVEN_ORDINARY_REPAIR=top2_critical` with `SPAN=2`
+shares the same four dormant rows dynamically, without reserving tail slots.
+It uses existing q1/q2 readouts and ordered FINAL statistics to estimate
+full-path survival, checks existing exact-context successors, and requires
+at least one predicted `K`-cycle lead. Deferred candidates may be reconsidered
+after real ancestor progress; no stage or KV state is guessed. The risk
+estimates are smoothed scheduling heuristics, not calibrated probabilities.
+`LOOPSPEC_RAVEN_ORDINARY_REPAIR_MIN_GAIN` is the minimum expected saved
+logical cycles, not a GPU-time guarantee. The scope remains greedy Raven
+causal q1 trees only. Compare explicit legacy and selective policies using
+`scripts/benchmark_ordinary_prewarm.py --q2-depth 0|16|24`.
+
+The experimental `REPAIR=block_critical` competes correction heads and real
+readout continuations in the same four-row budget. `REPAIR_RANK=2|3` limits
+own-context q1 alternatives; `REPAIR_LOSS_WEIGHT=0|1` optionally prioritizes
+positions whose correction would discard more already-advanced q1 suffix
+rows. These names have the `LOOPSPEC_RAVEN_ORDINARY_` prefix. Loss is a row-
+iteration scheduling proxy, not GPU latency. Every input still executes its
+ordinary roles and ordered FINAL; matching token, absolute index, full prefix
+and role KV remain mandatory. No independent verifier or larger attention
+tree is introduced. `scripts/benchmark_ordinary_block_repair.py` isolates
+loss weighting, rank-3 coverage and narrow span-3. Rejection metrics record
+discarded work and selected-continuation wait; waits can overlap and must not
+be added as GPU time. The experimental policy is not enabled by default.
+
+With q2 enabled, `LOOPSPEC_RAVEN_ORDINARY_REPAIR_CONTINUATION=keep|cached`
+can test exact-context continuation of selected repairs. The measured
+S32/K8/q2=24 critical `SPAN>=2` configuration defaults to `keep`; other
+schedules (including q2=16), explicit legacy policies and one-row budgets
+retain `off`. Explicit environment overrides always win.
+`keep` restores saved q1/q2 readouts after all ordinary-batch results are
+available, including already-finished FINAL descendants, without replaying
+or resetting them. `cached` also fills existing verified q1 suffixes into
+ordinary remaining loops, sharing `ORDINARY_CAUSAL_BIRTHS=6` across roots.
+Only uncomputed, non-in-flight exact children can receive cached hidden/KV;
+advanced rows are preserved. Ordered FINAL and existing per-role KV checks
+remain authoritative. Compare q2=16/24 and off/keep/cached with
+`scripts/benchmark_repair_wavefront.py --q2-depth 16|24`, which retains fresh
+same-card controls, normal EOS, actual output text and full-ID checks.
+
+`LOOPSPEC_RAVEN_ORDINARY_REPAIR_EARLY_SUCCESSORS=spare|tails` is a separate
+q2-on, `top2_critical`, `SPAN>=2` policy. S32/K8/q2=24 defaults to `spare`;
+all other schedules retain `off`. `spare`
+parks q2-unselected dormant subtrees without discarding hidden/KV or FINAL
+fallback, then counts only unparked repairs against the four-row compute
+budget. `tails` additionally gives admissible actual-own-q1 continuations
+priority over new correction roots. All still require the existing risk and
+predicted cycle-lead gate; q2=2K generally leaves no pre-hit tail window.
+Parked input storage is separately bounded to twice the active budget (eight
+states with four active rows), so this is a compute-versus-storage tradeoff,
+not a same-memory experiment. Same-stage descendants cannot consume a parked
+producer's unwritten KV. New tails execute ordinary pre/core/post roles in
+existing batches, never independent forwards. Compare both ablations with
+`scripts/benchmark_early_repair_successors.py --q2-depth 16|24`.
+
+Selective computed-node reuse is an independent, default-off q2=16
+experiment: `LOOPSPEC_RAVEN_Q1_SIBLING_REUSE=1`, `SIBLING_SCOPE=repair`,
+`SIBLING_CAPACITY=4`, `SIBLING_PER_TREE=1|2` (all flags share the
+`LOOPSPEC_RAVEN_Q1_` prefix). It retains only already-computed top-2
+correction heads of the selected q1 path. Exact cold ordinary repair inputs
+may consume their real q1 hidden, own readout and independently-owned role
+KV at birth, then enter normal remaining K graphs. Admission still shares
+four dormant rows and requires the existing critical gain/lead gate. A true
+tail can be born from that saved own-context readout; nothing skips FINAL.
+Cache storage is separate from the active repair budget, and transfer costs
+must be included in measured throughput. This does not enlarge the tree or
+launch another verifier.
+Optional `LOOPSPEC_RAVEN_Q1_SIBLING_CAUSAL=1` permits a checked computed
+correction to share its parent's equal-stage ordinary batch. Their exact
+full-context causal fork is resolved by the existing role mapping graph;
+uncomputed top-2 guesses, lagging/parked ancestors and ordered FINAL remain
+guarded. `scripts/benchmark_selective_q1_repair.py` isolates retained-node
+reuse, causal promotion and optional `EARLY_SUCCESSORS=spare` storage.
+These q2=16 switches remain experimental and default off: the October 4
+normal-EOS three-prompt screening reduced 539 to 536 cycles, but the highest
+single-run throughput was only 24.08 tok/s and was not a stable >25 tok/s
+result. Actual output IDs matched the fresh controls. Local detailed records
+and generated text are in `results/raven_q16_computed_20261004_review/`.
+
+First-rejection diagnostics are opt-in via
+`LOOPSPEC_RAVEN_Q1_REPAIR_COVERAGE=1` and optionally
+`LOOPSPEC_RAVEN_Q1_REPAIR_COVERAGE_RECORDS=1`. The CPU ledger follows each
+tree's selected q1 path to its first **ordered canonical FINAL** disagreement,
+including the tail bonus. It distinguishes actual q1 top-2 coverage, a
+computed tree child, retained state and the selected successor's progress.
+Coherent full-prefix checks exclude rejected ancestors; cohort counts can
+overlap, whereas canonical rejection and selected-wait counts are separate.
+`PipelineLane.index` identifies the predicted completion's index, not the
+offset of that lane's input token. This instrumentation adds no model work,
+readback or synchronization, but timing confirmation should disable it.
+
+Experimental `LOOPSPEC_RAVEN_Q1_SIBLING_LAYOUT=chain` with
+`SIBLING_SCOPE=repair` and `SIBLING_PER_TREE=2` retains the earliest computed
+top-2 correction and its **already-computed actual-own-q1 greedy tail**
+before a disconnected second head. Both share the existing four-state
+retention cap; no guessed tail acquires hidden/KV. Each state transfers only
+after the existing full-context and all-role prefix checks, then runs normal
+remaining loops and FINAL. Default layout remains `heads`.
+`scripts/benchmark_first_rejection_repair.py --diagnostic` isolates heads,
+connected state retention and continuation-biased allocation under the same
+eight-node tree budget. Without `--diagnostic` it measures actual throughput.
+The first three-prompt screen found 25 cohort first rejections, six already
+computed correct children and five retained/used corrections. Twelve actual
+top-2 corrections were absent from their tree; 17 rejections were tail bonus
+disagreements. Ordinary progress was not entirely lost: 23/25 selected
+successors were nonzero-stage. Connected retention added one FINAL-used tail
+but did not reduce the 536 cycles; continuation-biased tree allocation used
+541 cycles. These switches remain default-off, not a demonstrated speedup.
+The uninstrumented, reverse-order two-round confirmation measured 19.59
+tok/s for same-kernel native LoopSpec, 23.83 for the prior selective control
+and 23.62 for connected retention. Both fusion configurations used 536
+cycles and 4,288 actual core batches per three-prompt round; connected
+retention was 0.88% slower, not a stable improvement. All 33 valid screening
+and confirmation requests matched complete output IDs and normal EOS.
+Full IDs, first-rejection records and model text are preserved under
+`results/raven_q16_first_repair_20261004_review/`.
+
+Boundary repair is a separate, default-off Raven experiment.
+`LOOPSPEC_RAVEN_ORDINARY_REPAIR_BOUNDARY=frontier|aligned|both` uses exact
+q1 tree root/tail identities, not an oracle for the future first rejection.
+`aligned` avoids parking an already-computed correction at owner q2 when
+its real completion receipt has kept pace. It requires critical top-2
+repair, early parking and retained continuation. Ranked token IDs alone
+cannot qualify: successful full-context, all-role hidden/KV transfer is
+mandatory. The child and its existing descendants still run normal roles;
+only ordered FINAL can authorize their outputs. Same-batch GPU completion
+receipts avoid comparing a newly updated parent to a not-yet-updated Python
+child. Active repairs remain four, resident parked states eight, sibling
+snapshots four; these are compute and storage caps, not equal total memory
+to unmodified LoopSpec.
+
+Optional `LOOPSPEC_RAVEN_REPAIR_BOUNDARY_Q2_SUPPORT=2|4` retains only heads
+also supported by the owner's actual q2 candidates. It implicitly enables
+`LOOPSPEC_RAVEN_REPAIR_Q2_READBACK=1`. Readback-only q2 supplies scheduling
+evidence, **not automaton or q1 overlay updates**, and introduces no model
+forward. A separate readback-only control measures its reduction/transfer
+cost. The October 4 three-prompt diagnostic kept 47 heads with support-2
+(versus 59 unfiltered), used one, and pruned 46. That actual correction
+reached FINAL at selection rather than stage 16. However, one added grouped
+FINAL was offset by one added empty cycle: all retained 536 cycles. The
+uninstrumented same-card two-round comparison measured 23.41 tok/s for the
+prior selective control, 23.25 for readback only, and 23.38/23.32 for support
+2/4. These are not speedups over the prior control and are not defaults.
+All 99 requests across the boundary allocation, frontier, alignment and q2
+support screens/confirmations matched full reference IDs and normal EOS.
+Archived source hashes, work counters, rejection records and generated text
+are available in `results/raven_boundary_repair_20261004_review/`.
+
+`LOOPSPEC_Q1_TREE_RESERVE_POLICY=boundary` is another independent opt-in
+allocation: keep the protected spine, then place one missing top-2 head per
+parent, root first and then an exact-context or deepest remaining boundary.
+It neither knows future FINAL nor adds a model query. The initial screen
+increased 536 to 544 cycles, so it was not selected. Diagnostics additionally
+distinguish a fresh verified top-2 token from the candidate row actually
+available before tree construction; ten of the twelve missing corrections
+were absent from that prebuild row. This is not proof that every unqueried
+automaton entry was empty.
+
+Experimental `LOOPSPEC_RAVEN_REPAIR_BOUNDARY_TAIL=spare|first|chain` offers a
+bounded own-q1 successor of an aligned, physically computed head before
+FINAL. It relaxes only the heuristic risk prior, never a dependency or
+predicted K-cycle-lead gate, and shares the existing row/span caps. `first`
+changes admission priority; `spare` keeps gain ordering. It is off by
+default, with no claimed speed benefit. `chain` additionally requires
+`LOOPSPEC_RAVEN_ORDINARY_REPAIR_SPAN>=3` without increasing the four-row
+compute cap. For actual own-q1 descendants of a physically retained aligned
+head, it corrects the assumption that a matching q2 on a **dormant** owner
+already activated the continuation: dormant owners suppress ordinary child
+birth. A normal owner, existing matching child, cold/parked state or missing
+role dependency retains its original gate. Each new input starts at zero
+unless a separately checked computed state is available. Run
+`scripts/benchmark_boundary_tail.py --diagnostic` to inspect the selected
+head's actual own q1/q2 and exact-prefix successor stages; omit the switch
+for timing. The matched controls and full generated text are retained.
+`scripts/benchmark_boundary_chain.py` separately controls a plain span-3
+increase and corrected dormant-q2 tail admission. Do not interpret a larger
+span or a local FINAL stage as net saved cycles without the work counters.
+On the same 343-token code request, aligned support-2 moved the selected
+repair from stage 16 to FINAL and its own-q1 successor from 8 to 24, but the
+next exact input remained at stage zero. The chain-3 prototype advanced that
+next input to stage 16; overall cycles nevertheless increased 311 to 313
+because grouped extra FINAL fell by one and empty cycles increased by one.
+This is a demonstrated local progress improvement, not a throughput win.
+Combining existing connected q1 retention with alignment retained the same
+four snapshot states; span-2/3 both used 312 cycles, not an improvement over
+311. These rejected settings stay opt-in. Complete output IDs matched in
+both screens. First-rejection records also include the chosen head's actual
+own-q1 prediction and the tree's computed children under that head, to
+separate missing tail coverage from a failed state transfer.
+The final computed-child audit found all three FINAL-used cached heads on
+that request lacked their actual own-q1 continuation in the tree. For the
+correction at completion index 331, the reused head predicted token 44 but
+the tree's only child below it was token 295. Connected retention therefore
+could not reuse that correct tail: this was missing computed coverage, not
+merely a dropped matching cache consumer. The combined audit validated all
+118 normal-EOS requests, frozen source archives and state/KV ownership
+closures. CPU-masked full regression: 2,251 passed, 302 skipped. The experiments
+remain off by default; GPU 3 was released after the screens.
+
+Experimental `LOOPSPEC_Q1_TREE_COMPUTED_ANCHOR=repair` re-expands the live,
+q2/FINAL-selected repair wavefront from its **own complete-context q1** row.
+The already-computed input keeps its state and current stage; its native
+bonus becomes a fresh successor-tree root. Top-k tie order does not select
+that edge. Complete context, index, absolute position, state identity and
+every materialized q1 role cursor are rechecked at consumption. Checked
+sibling promotions now publish their own input row, never fabricated logits
+for the uncomputed bonus. All successors still finish ordinary remaining
+loops and ordered FINAL. The 343-token normal-EOS code screen matched full
+native IDs: 54 anchored calls produced 79 q1 inputs, with 63 eventual FINAL
+inputs (17 nonroots). It retained 311 cycles / 2,488 actual core batches,
+identical to the prior control: this is not a net speedup. A separate cached
+birth control likewise retained 311 cycles. Diagnostics and full outputs
+are in `results/raven_repair_anchor_20261004_review/`.
+
+`LOOPSPEC_Q1_TREE_COMPUTED_ANCHOR=repair_early` additionally allows an
+already-admitted cold native-bonus tail of a physically computed dormant
+head. Both input identity receipts, the head's causal q1 provenance, existing
+span/active-row bounds and unparked status are required; no new dormant
+admission is invented. A tree verified from this input can hand its real
+selected q1 suffix to restored exact-input children. Progressed children are
+never replaced, and missing roles or a different token/context fail closed.
+Cached continuation shares the ordinary six-row birth budget. There is no
+new target verifier, forced q1-only acceptance or enlarged eight-node tree.
+The earlier GPU screen applies only to selected mode before this additional
+handoff change. Early mode and the new handoff have CPU regression coverage,
+but their GPU correctness/performance remain unverified: all authorized
+non-6 cards were occupied when the short test was attempted. Both modes are
+opt-in; no new default or speed claim. Run
+`scripts/benchmark_repair_q1_anchor.py --diagnostic` for ID/coverage/work
+screening, and omit `--diagnostic` for a separate timing confirmation.
+
 Start a LoopSpec server on GPU 0:
 
 ```bash
@@ -135,6 +388,346 @@ the replacement (the native choice is evaluated against the same final token).
 In two-child mode, `echo_multi_alternates_{offered,verified,accepted}` and their
 `_history`/`_bonus` variants count the additional ECHO child. `pre_rows`,
 `recurrent_rows`, and `post_rows` report total pipeline work.
+
+### Bounded native q1 tails (Raven diagnostic)
+
+`LOOPSPEC_Q1_TREE_NATIVE_TAIL_STEPS=1|2` reserves part of the configured
+captured-row ceiling for real singleton q1 continuations. With an eight-row
+ceiling and captures `1,4,8`, the main tree uses four rows; the additional
+inputs use the preceding completed input's **native prediction**, never
+top-k tie order or logits borrowed from a different context. Each new input
+actually completes its own q1 under the entire owned prefix. Main and tail
+hidden/injected/KV states then join the ordinary causal wavefront at K;
+existing parents keep their progress and all remaining loops and ordered
+FINAL checks are still required. This does not authorize q1-only commits.
+
+This optional prototype currently requires Raven parallel q1, ordinary causal
+batching, greedy decoding, width-one capture, `BONUS_OVERLAP=1`,
+`BONUS_CORE_GROUP=1`, `BONUS_NODES=1`, `BONUS_MIN_CANDIDATE_PATH=1`, and
+`BONUS_CROSS_CYCLE=0` (all names after the first are prefixed
+`LOOPSPEC_Q1_TREE_`). It is incompatible with private staircases, target
+blocks, tail bridges and ordinary coalesced/patch/two-cycle experiments.
+The prefix and progress receipts are parameterized by S/K, but this is not
+an Ouro runtime implementation. The default is **off**.
+
+The matched runner fixes the existing eight-row ceiling and capture arenas,
+includes both four- and eight-row no-rollout controls and a fresh equally
+kernel-optimized LoopSpec control, and charges **every** actual q1 forward:
+
+```bash
+.venv/bin/python scripts/benchmark_raven_native_tail.py \
+  --root results/raven_native_tail_new --gpu 8 --cap 384 --ids 2,3,6 \
+  --rounds 2 --timing-only --require-idle-before-arm
+```
+
+Use `q1_tree_coverage_native_wavefront_{births,first_remaining_aligned,final_used,pruned_or_stopped,pending}`
+to audit actual consumption and progress, and `q1_total_forward_passes` to
+count real model passes. Do not equate the mandatory root of a singleton
+forward with a successfully guessed token, or omit its target computation.
+
+The 2026-10-03 same-card GPU9 two-round screen (official chat, normal EOS,
+position-indexed diagnostic initializer) found 23.47 tok/s and 1,136 cycles
+for the existing eight-row tree, versus 19.14 tok/s and 1,062 cycles for two
+native tail inputs. Actual core batches increased from 9,088 to 11,152.
+All output IDs matched the fresh LoopSpec reference, and all 324 consumed
+native inputs joined their parents at K without a progress rollback. More
+continuous submission did **not** offset the extra uncovered q1 work;
+leave this prototype off for speed. This screen is not an HF accuracy claim.
+See `results/raven_native_tail_gpu9_20261003_v1/native_tail_summary.json`
+and `model_outputs.txt` in the same directory for costs and concrete output.
+
+### CPU-only q1 source-context witnesses (experimental)
+
+`LOOPSPEC_Q1_TREE_CONTEXT_WITNESS=shadow|context|mix|repair` retains multiple
+already-read q1 rows together with their complete source contexts. Ordinary,
+selected-tree, cached and existing bonus readouts share the publisher; this
+option does **not** enable a bonus forward or extra device top-k readback.
+The default is `off`. It requires greedy q1 trees and existing ordinary q1
+updates (`LOOPSPEC_ECHO_UPDATE_LEVELS=q1`).
+
+Exact full-context rows keep priority. For an uncomputed input, the optional
+fallback considers only source contexts that are real ancestors of the
+queried branch, with matching retained origin and available cycle. It ranks
+these by suffix span, recent token/bigram overlap and recency. `context`
+uses the best source's row; `mix` reserves alternatives for equally specific
+source rows' native top-1 predictions. `repair` preserves the old first two
+candidates and uses at most one later slot for a previously absent native
+prediction. An ancestor's logits remain
+**approximate proposals**, never the new input's own logits or a hidden/KV
+receipt. All accepted inputs still complete the ordinary remaining loops
+and ordered FINAL checks. No S/K-specific stage shortcut is introduced.
+
+`shadow` returns the existing proposal unchanged. It freezes all candidate
+variants before verification and assesses them only if that full input's
+real q1 result is subsequently read. These counters are conditional on
+reaching verification, not a complete or independent accuracy benchmark.
+Memory is bounded to 512 source rows / 24 per last token and 1,024 pending
+assessment receipts. Final rejection prunes incompatible branches but keeps
+consumed, compatible ancestor rows for later retrieval. Subsequent pruning
+checks only the newly committed prefix delta, not every old ancestor's full
+context; multi-token commits still validate the complete new segment.
+
+The matched runner fixes the eight-node/depth-six best preset, graph arenas,
+gate, warmup and kernel switches and includes a fresh LoopSpec reference:
+
+```bash
+.venv/bin/python scripts/benchmark_raven_context_witness.py \
+  --root results/raven_context_witness_new --gpu 8 --cap 384 --ids 2,3,6 \
+  --rounds 2 --timing-only --require-idle-before-arm
+```
+
+`context_witness_summary.json` includes candidate counters, actual core work,
+continuous FINAL reuse and shadow/control execution parity. Full model
+answers are retained in `model_outputs.txt`. Do not treat more retrieved
+candidates or high conditional q1 agreement as demonstrated acceleration.
+
+Initial same-card GPU9 screen (2026-10-03, three chat/EOS prompts, two rounds):
+the control ran at 23.42 tok/s, 1,136 cycles and 276 extra continuous FINAL
+inputs; `context` gave 22.87 tok/s, 1,144 cycles and 268 extra inputs;
+`mix` gave 22.92 tok/s, 1,136 cycles and 276 extra inputs. All output IDs
+matched the fresh LoopSpec reference. The matched one-round GPU8 shadow
+diagnostic covered 214/364 later-computed native q1 labels versus 208/364 for the unchanged baseline,
+but this small retrieval improvement did not yield more physical FINAL
+reuse. These initial variants are not a new speed default. Source-frozen
+results and actual answers are under
+`results/raven_context_witness_gpu9_20261003_v1/` (timing) and the equivalent
+`gpu8` directory (diagnostic). The conservative `repair` variant is a
+separate follow-up, not part of that first screen.
+
+The follow-up (`results/raven_context_witness_gpu9_20261003_v2/`) extends
+the check to eight prompts, two rounds, normal EOS and a 384-token cap.
+The fixed eight-node control achieved 22.04 tok/s, 3,068 cycles and 612
+extra continuous FINAL inputs; conservative `repair` achieved 21.87 tok/s,
+3,074 cycles and 606 extra inputs. Extra FINAL inputs per tree were
+0.654 versus 0.652. Both had 610 no-commit cycles. All 48 output sequences
+matched their same-prompt/round LoopSpec reference, with no capped requests
+or independent bonus/target-block forwards. The original control remains
+the performance choice; witness modes remain **off by default**.
+
+Full-context future-input lookup hits were zero in this extended check:
+retaining complete *source* identity did not make old ancestor logits the
+uncomputed future input's own logits. The diagnostic top-3 coverage gain
+did not turn into more physical FINAL reuse. Source archives, per-request
+metrics and model answers are retained with the results. These runs use the
+position-indexed diagnostic initial-state seed and are not an HF accuracy
+benchmark; several arithmetic answers are wrong in the baseline as well.
+
+### Attribute candidates to the first miss on the final surviving path
+
+`LOOPSPEC_Q1_TREE_FRONTIER_LEDGER=1` is an **off-by-default diagnostic** for
+`LOOPSPEC_Q1_TREE_CONTEXT_WITNESS=shadow`. It freezes baseline/context/mix/repair
+CPU proposal trees before GPU verification, using the identical history,
+node/depth budget and allocator parameters. Baseline replay must reproduce
+the actual tree. Counterfactual lookups do not update memory, LRU order,
+candidate receipts or lookup counters, and do not launch model work. The
+initial diagnostic supports greedy main trees without independent bonus,
+native-tail or bridge rollouts; no model-specific S/K shortcut is used.
+
+The selected path's first missing q1 child is settled against ordered FINAL
+commits using the root's full retained context and absolute input index.
+Dead ancestors, an earlier FINAL rejection, a wrong tail bonus, exhausted
+depth/budget, EOS and length limits are not credited as repair opportunities.
+Even a matching bonus must subsequently be consumed as an input and reach
+FINAL. An alternative qualifies only if it preserves all known preceding
+q1 edges, allocates the missing token without widening the captured graph,
+and that input's q1 row was not already available at launch. Cached FINAL
+inputs that its allocation would remove are reported separately as risks.
+Cache-use attribution checks the actual supplying tree's branch/index pair
+as well as the full input prefix; a same-prefix cohort is not automatically
+credited with another tree's physical state reuse.
+Unique input positions are deduplicated; opportunities are **not measured
+token/cycle savings**, and unseen continuations after the first miss are not
+assigned oracle labels.
+
+```bash
+.venv/bin/python scripts/benchmark_raven_q1_frontier.py \
+  --root results/raven_q1_frontier_new --gpu 8 --cap 384 --ids 2,3,6 \
+  --rounds 2 --require-idle-before-arm
+```
+
+The runner compares the fixed eight-node/depth-six control, candidate-row
+shadowing, and full frontier attribution against a fresh LoopSpec reference.
+It checks exact output IDs, cycles and actual model work across shadow arms.
+`frontier_summary.json` contains aggregate funnels and parity;
+`frontier_cohorts.json` retains frozen trees, candidate ranks/sources, first
+miss positions and FINAL outcomes; `model_outputs.txt` contains actual answers.
+`--timing-only` disables detailed records but keeps frontier accounting, so
+the frontier arm still measures **diagnostic overhead**, not deployment speed.
+
+The 2026-10-04 matched screen (eight prompts, three arms, cap 384, normal EOS)
+completed on GPU0/1 after an unrelated job occupied GPU8/9 during a retry.
+All 24 output sequences matched the fresh same-card reference; shadow/control
+cycles and model work were identical. Of 468 trees, 374 stopped at a missing
+q1 candidate. FINAL attribution removed 70 dead-ancestor, 15 earlier-prefix
+rejection, 44 wrong-bonus and 3 termination-censored cases, leaving 242 live
+frontiers. Of these, 211 were within the first two edges after the root.
+At unchanged budgets, context/mix/repair proposed respectively 11/18/9
+eligible first-miss inputs, while risking displacement of 23/22/4 existing
+cached FINAL inputs. These quantities are not measured net saved cycles.
+All nine conservative-repair opportunities were immediately after the root.
+The default proposal policy is unchanged; stronger shallow candidate
+selection must also protect useful existing continuations. See
+`results/raven_q1_frontier_20261004_review/report.json` and `examples.json`
+for the source-verified audit, caveats and concrete token-level examples.
+
+### Fixed-budget root graft (experimental)
+
+`LOOPSPEC_Q1_TREE_ROOT_GRAFT=cover|repair|novel` is off by default. It requires
+`LOOPSPEC_Q1_TREE_CONTEXT_WITNESS=shadow` and greedy online main trees without
+independent bonus/tail/bridge rollouts or frontier replay. First build the
+unchanged baseline tree. Then add at most one missing root child, paying for
+it by removing the deepest terminal leaf at edge depth >= 3. All existing
+depth-one/two edges and internal nodes remain; BFS indices, ancestry masks,
+positions and leaf paths are rebuilt. The actual node count and captured
+width do not grow, but one deep path may shorten by one input.
+
+`cover` uses only the old root top-k; `repair` can use a compatible ancestor's
+already-read native q1 top-1 in a lower-ranked slot. This historical evidence
+is an approximate proposal for the new context, **not** that context's own
+logits or permission to commit. Exact full-context baseline rows are left
+alone. `novel` additionally requires the first missing repair candidate to
+be absent from the entire old root row; otherwise keep the baseline tree
+intact. It does not skip over a higher-ranked missing old candidate to hunt
+for novelty. This separates genuinely new q1 evidence from indiscriminate
+old top-k expansion. Ordinary remaining recurrences, joint K core/POST, KV checks and
+ordered FINAL commits are unchanged. No extra model forward is introduced.
+`LOOPSPEC_Q1_TREE_ROOT_GRAFT_MIN_DEPTH` defaults to 3 (edges, root at zero)
+and cannot be lowered below 3.
+
+```bash
+.venv/bin/python scripts/benchmark_raven_root_graft.py \
+  --root results/raven_root_graft_new --gpu 8 --cap 384 --ids 0,1,2,3 \
+  --rounds 2 --heldout --timing-only --require-idle-before-arm \
+  --arms tree8_control,witness_shadow,root_cover,root_repair,root_novel
+```
+
+The matched Raven S32/K8 experiment keeps the eight-node/depth-six budget,
+gate and wavefront settings fixed. It includes a fresh same-card LoopSpec
+reference; `--heldout` uses four new prompts independent of the earlier
+eight-prompt frontier ledger. Compare shadow/control for memory overhead,
+cover/shadow for allocation, and repair/cover for candidate evidence. All
+outputs and token IDs are saved. Graft counters distinguish proposals,
+q1 selections and physically reused inputs that reach FINAL. Diagnostic
+records also identify removed leaves subsequently needed by the surviving
+path. These gains/risks alone are not saved cycles: compare total cycles,
+actual core batches, and timing-only throughput before enabling the policy.
+
+The first 2026-10-04 root-graft screen completed 80 requests on GPU0/1, all
+with exact same-card LoopSpec output IDs and normal EOS. Eight development
+prompts gave 1534/1536/1532 cycles for control/cover/repair; four new prompts
+(two rounds) gave 1576/1572/1570. Timing-only repair was 23.03 tok/s versus
+23.13 for the fixed-tree control: the small cycle reduction did **not** prove
+a throughput improvement. Development repair records separated 94 novel
+q1 grafts (10 added cached FINAL inputs, one needed donor removed) from 300
+old-candidate grafts (five added inputs, nine needed donors removed).
+These are cohort-level gains/risks, not net cycle savings. They motivated the
+more conservative `novel` gate, selected from development evidence. The
+four new prompts are reused in follow-up screening, not a new untouched
+test set. Source archives, full answers and the audit are retained under
+`results/raven_root_graft_gpu{0,1}_20261004_v1` and
+`results/raven_root_graft_20261004_review/report.json`.
+
+The conservative follow-up completed another 48 exact-ID, natural-EOS
+requests. On the eight development prompts, `novel` used 91 grafts, realized
+nine added cached FINAL inputs and displaced one needed donor; unique extra
+FINAL inputs rose 306 -> 312 and cycles fell 1534 -> 1528. Mean q1 acceptance
+(including root) rose 1.887 -> 1.901. On the four other prompts (two rounds),
+112 grafts realized six added cached FINAL inputs and requested no removed
+leaf; unique extra FINAL inputs rose 306 -> 310, cycles fell 1576 -> 1572,
+and mean q1 acceptance rose 1.824 -> 1.845. Yet timing-only throughput was
+22.86 vs 23.26 tok/s for the unchanged tree. Tree calls increased 500 -> 504
+and captured tree rows 3964 -> 3996 in that set. Better local candidates did
+not establish an overall speedup; keep the policy experimental/off. Actual
+core batches fell 12608 -> 12576, but fewer batches do not guarantee less
+row work or lower latency. The row-iteration proxy in reports mixes unpadded
+ordinary rows and captured tree rows; it is not physical padded-kernel FLOPs.
+See `results/raven_root_novel_20261004_review/report.json` and the full
+answers in `results/raven_root_novel_gpu{0,1}_20261004_v1/model_outputs.txt`.
+
+### Raven pipeline-depth controls
+
+`scripts/benchmark_raven_pipeline_depth.py` keeps corrected Huginn/Raven's
+total recurrence count at **S=32** and sweeps `--first K` over 1/2/4/8/16:
+these mean 32/16/8/4/2 pipeline levels, not different target-model depths.
+The second readout stays at absolute recurrence 16 for K1/2/4/8. K16 is a
+separate q1-only + FINAL boundary case; it does not have a distinct q2.
+Changing K changes the q1 readout's depth as well as the pipeline depth, so
+this is a schedule ablation, not an isolated causal effect of level count.
+
+Each invocation includes three fresh, same-card arms: native LoopSpec
+scheduling; the same scheduling with shared RMS/adapter and K-step graph
+optimizations; and the current causal-wavefront/tree fusion with those
+shared optimizations. The fusion keeps eight nodes, depth six, gate two,
+warmup 32 and q1 top-k automaton updates. Witness/root grafts, independent
+bonus forwards, private target blocks and diagnostic synchronizations are
+off. K1 disables only K-step graph grouping (ordinary grouping requires
+K>=2), keeping ordinary and regular joint core/POST graphs. Its native
+lane bound is 168, so fusion capacity is never the old invalid fixed 64:
+the wrapper uses `max(64, native_lane_bound)` for every schedule.
+
+```bash
+.venv/bin/python scripts/benchmark_raven_pipeline_depth.py \
+  --root results/raven_pipeline_depth_new_K8 --gpu 8 --first 8 \
+  --cap 384 --ids 0,1,2,3,4,5,6,7 --rounds 2 --require-idle-before-arm
+```
+
+Use an idle GPU other than 6. Official chat, normal EOS, BF16, single-split
+attention, position-indexed state seed 0, and memory fraction 0.60 are
+shared across the arms. The driver archives source and prompt manifests,
+rejects source drift, checks exact output IDs by `(round, prompt_id)` and
+request-aligned metrics, and saves `model_outputs.txt/json` and
+`pipeline_depth_summary.json`. Failed arms have no speedup ratio and are
+excluded from timing conclusions. Acceptance includes the input root;
+cohort survival/conversion and committed-input q1/FINAL agreement are not
+unconditional q1 accuracy. For every completed request, the audit checks:
+
+`pipeline_cycles = decode_FINAL_tokens - extra_grouped_commits + no_commit_cycles`
+
+The 2026-10-04 review, CSV and all complete model answers are under
+`results/raven_pipeline_depth_20261004_review/`. K4/K8 additionally receive
+cross-card confirmations on GPU2/3 with reversed arm order. Source archives
+are independently verified: serving and shared harness code are identical;
+only the benchmark wrapper changed to guard K1 grouping and failed-arm
+reporting. These are eight-prompt, two-round schedule screens, not a full
+accuracy or long-context benchmark. Output identity does not establish
+independent HF reference accuracy.
+
+The complete screen contains 336 exact-ID, natural-EOS requests (five
+depths plus two cross-card confirmations, three arms, eight prompts, two
+rounds). Rates are total decode tokens / total decode seconds; cycles below
+are totals for 16 requests, excluding prefill's first completion token.
+Primary same-card results:
+
+| Levels (K) | Original tok/s | Shared-kernel tok/s | Fusion tok/s | Fusion/shared | Cycles: original -> fusion |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 32 (1) | 5.499 | 5.615 | 5.232 | 0.932x | 33152 -> 33204 |
+| 16 (2) | 12.684 | 12.982 | 11.869 | 0.914x | 13894 -> 13876 |
+| 8 (4) | 19.166 | 19.554 | 19.230 | 0.983x | 6204 -> 5786 |
+| 4 (8) | 18.091 | 18.546 | 21.245 | 1.146x | 3680 -> 3068 |
+| 2 (16, q1-only) | 11.652 | 11.898 | 14.414 | 1.211x | 3194 -> 2554 |
+
+Primary GPUs are 0/1/2/3/7 respectively; do not infer a hardware-controlled
+global K optimum from absolute cross-GPU rates. K4/K8 were also each run on
+both GPU2 and GPU3: K4 fusion/shared ratios were 0.983/0.985; K8 ratios were
+1.148/1.146. Native/shared-kernel LoopSpec was faster at K4 on both cards,
+while fusion was faster at K8. Against the faster of those two optimized
+native settings, fusion K8 gains **1.108-1.121x overall**, 1.147-1.162x on
+arithmetic and 1.059-1.069x on mixed. Comparing only identical K would
+overstate the advantage over a tuned baseline.
+
+The root-context survival fractions at K1/2/4/8/16 were
+9.1/18.6/43.8/81.6/96.3%. Mean local q1 acceptance (including root) was
+3.322/2.501/2.123/1.887/1.780, but extra grouped FINAL commits per tree were
+only 0.042/0.126/0.372/0.654/0.742. K1's 44 extra grouped commits were offset
+by 96 added no-commit cycles; K2's 144 were offset by 126. K4/8/16 added no
+no-commit cycles, so their extra grouped commits equalled the saved cycles.
+Thus high local acceptance at very early q1 does not demonstrate useful
+target-path drafts. K4 saves 6.7% of cycles without a throughput gain; K8
+saves 16.6% and decreases actual core batches from 29440 to 24544, with
+98.3% of tree calls sharing their core work with ordinary rows. The row-work
+proxy still increases and is not physical padded FLOPs. K16 has the largest
+relative speedup, not the fastest absolute fusion: its deeper q1 and the
+absence of a distinct q2 change the cost/quality tradeoff.
 
 ### ECHO q1 block verification (experimental)
 

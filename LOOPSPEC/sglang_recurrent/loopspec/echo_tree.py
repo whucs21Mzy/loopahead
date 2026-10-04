@@ -14,6 +14,8 @@ from typing import Hashable, Protocol, Sequence
 
 import torch
 
+from .q1_evidence import Q1TopKEvidence, proposal_result
+
 
 class EchoQ1TwoTierMemory:
     """Contextual q1-logit memory with branch-local speculative overlays.
@@ -34,7 +36,11 @@ class EchoQ1TwoTierMemory:
         branch_overlay_delay_cycles: int = 0,
         suffix_backoff: int = 0, suffix_min_support: int = 2,
         suffix_local: bool = False, suffix_longest: bool = False, suffix_mix: bool = False,
+        suffix_cross_tier: bool = False,
         future_logits_mode: str = 'off',
+        track_context_origins: bool = False,
+        computed_logits_mode: str = 'off',
+        context_witness_mode: str = 'off',
     ):
         if ngram < 2:
             raise ValueError("q1 tree n-gram must be at least 2")
@@ -53,6 +59,19 @@ class EchoQ1TwoTierMemory:
         if future_logits_mode not in {'off', 'accepted', 'all'}:
             raise ValueError('future q1 logits must be off, accepted, or all')
         self.future_logits = None
+        if computed_logits_mode not in {'off', 'ordinary', 'available'}:
+            raise ValueError('computed q1 logits must be off, ordinary, or available')
+        self.computed_logits_mode = computed_logits_mode
+        self.computed_logits = None
+        from .q1_context_witness import Q1ContextWitness
+        if context_witness_mode not in Q1ContextWitness.MODES:
+            raise ValueError('unknown q1 context witness mode')
+        self.context_witness = (Q1ContextWitness(context_witness_mode)
+            if context_witness_mode != 'off' and online_updates and promote_topk
+            and allow_branch_overlay else None)
+        if computed_logits_mode != 'off' and online_updates and promote_topk and allow_branch_overlay:
+            from .q1_computed import ComputedQ1Logits
+            self.computed_logits = ComputedQ1Logits()
         if future_logits_mode != 'off' and online_updates and promote_topk and allow_branch_overlay:
             from .q1_future import FutureQ1Logits
             self.future_logits = FutureQ1Logits()
@@ -64,6 +83,12 @@ class EchoQ1TwoTierMemory:
         if suffix_mix and not suffix_longest:
             raise ValueError('q1 suffix mixture requires longest-suffix indexing')
         self.suffix_mix = suffix_mix
+        if suffix_cross_tier and (not suffix_backoff or not suffix_longest):
+            raise ValueError('cross-tier suffix selection requires longest-suffix indexing')
+        self.suffix_cross_tier = suffix_cross_tier
+        self.suffix_cross_tier_committed_wins = 0
+        self.suffix_cross_tier_local_wins = 0
+        self.suffix_cross_tier_blocked = 0
         self.suffix_mixed_hits = 0
         self.suffix_longest_hits = 0
         self.suffix_match_tokens = 0
@@ -87,6 +112,7 @@ class EchoQ1TwoTierMemory:
         self.verified_contexts: set[tuple[int, ...]] = set()
         self.verified_context_support: Counter[tuple[int, ...]] = Counter()
         self._topk_by_context: OrderedDict[tuple[int, ...], tuple[int, ...]] = OrderedDict()
+        self._topk_context_origins = {} if track_context_origins else None
         self.staged_topk_rows = 0
         self.promoted_topk_rows = 0
         self.context_cache_hits = 0
@@ -159,18 +185,43 @@ class EchoQ1TwoTierMemory:
         return len(self._topk_by_context)
 
     def lookup_topk(
+        self, context, branch_overlay=(), *, current_cycle=None,
+        record_lookup=True, _evidence=False,
+    ):
+        witness = self.context_witness
+        if witness is None:
+            return self._lookup_topk_base(context, branch_overlay, current_cycle=current_cycle,
+                record_lookup=record_lookup, _evidence=_evidence)
+        baseline = self._lookup_topk_base(context, branch_overlay, current_cycle=current_cycle,
+            record_lookup=record_lookup, _evidence=True)
+        result = witness.choose(context, baseline, cycle=current_cycle, record=record_lookup)
+        return result if _evidence else (result.row, result.source)
+
+    def _lookup_topk_base(
         self,
         context: Sequence[int],
         branch_overlay: Sequence[tuple] = (),
         *, current_cycle: int | None = None,
         record_lookup: bool = True,
+        _evidence: bool = False,
     ) -> tuple[tuple[int, ...] | None, str | None]:
         """Prefer exact future inputs, then current-branch contextual rows."""
+        if self.computed_logits is not None:
+            computed = self.computed_logits.lookup(context, cycle=current_cycle, record=record_lookup)
+            if computed is not None:
+                return proposal_result(computed, 'computed', evidence=_evidence,
+                    matched_tokens=len(context), scope='full_context')
         if self.future_logits is not None:
             future = self.future_logits.lookup(context, cycle=current_cycle, record=record_lookup)
             if future is not None:
-                return future, 'future'
+                return proposal_result(future, 'future', evidence=_evidence,
+                    matched_tokens=len(context), scope='full_context')
         key = self.context_key(context)
+        def contextual(row, source, origin=None):
+            exact = _evidence and origin is not None and origin == tuple(context)
+            return proposal_result(row, source, evidence=_evidence,
+                matched_tokens=len(context) if exact else len(key),
+                scope='full_context' if exact else 'context_key')
         if self.allow_branch_overlay:
             for entry in reversed(branch_overlay):
                 if len(entry) == 2:
@@ -186,7 +237,7 @@ class EchoQ1TwoTierMemory:
                             self.branch_overlay_delayed_skips += 1
                         continue
                     if not record_lookup:
-                        return row, "overlay"
+                        return contextual(row, "overlay", getattr(entry, 'context', None))
                     self.branch_overlay_hits += 1
                     committed = self._topk_by_context.get(key)
                     if committed is None:
@@ -199,10 +250,13 @@ class EchoQ1TwoTierMemory:
                         self.branch_overlay_redundant_hits += 1
                     else:
                         self.branch_overlay_conflicting_hits += 1
-                    return row, "overlay"
+                    return contextual(row, "overlay", getattr(entry, 'context', None))
         row = self._topk_by_context.get(key)
         if row is None:
             if self.suffix_backoff and len(key) >= self.suffix_backoff:
+                if self.suffix_cross_tier:
+                    return self._lookup_cross_tier_suffix(
+                        key, branch_overlay, current_cycle, record_lookup, evidence=_evidence)
                 if (self.suffix_local and self.allow_branch_overlay
                         and self.promote_topk and self.online_updates):
                     # Draft-only alias of a recent q1 row on THIS branch.
@@ -224,7 +278,8 @@ class EchoQ1TwoTierMemory:
                     if best_row is not None:
                         if record_lookup:
                             self.suffix_local_hits += 1
-                        return best_row, 'overlay_backoff'
+                        return proposal_result(best_row, 'overlay_backoff', evidence=_evidence,
+                            matched_tokens=best_length, scope='suffix')
                 lengths = (range(min(len(key), self.ngram - 1), self.suffix_backoff - 1, -1)
                            if self.suffix_longest else (self.suffix_backoff,))
                 for length in lengths:
@@ -253,20 +308,94 @@ class EchoQ1TwoTierMemory:
                         candidate = tuple(dict.fromkeys((candidate[0], *alternatives, *candidate[1:])))[:len(candidate)]
                         if record_lookup:
                             self.suffix_mixed_hits += candidate != fallback[0]
-                    return candidate, 'backoff'
-            return None, None
+                    return proposal_result(candidate, 'backoff', evidence=_evidence,
+                        matched_tokens=length, scope='suffix')
+            return proposal_result(None, None, evidence=_evidence)
+        origin = (self._topk_context_origins.get(key)
+                  if _evidence and self._topk_context_origins is not None else None)
         if not record_lookup:
-            return row, 'committed'
+            return contextual(row, 'committed', origin)
         self._topk_by_context.move_to_end(key)
         self.context_cache_hits += 1
-        return row, "committed"
+        return contextual(row, "committed", origin)
+
+    def lookup_topk_evidence(self, context, branch_overlay=(), *,
+                             current_cycle=None, record_lookup=True):
+        """Same lookup/counters, with the actual matched span; no second query."""
+        return self.lookup_topk(context, branch_overlay, current_cycle=current_cycle,
+                                record_lookup=record_lookup, _evidence=True)
+
+    def _lookup_cross_tier_suffix(self, key, overlay, cycle, record, *, evidence=False):
+        """Longest context across tiers; early q1 wins equal-length ties.
+
+        A recent one-token alias must not eclipse a longer committed match.
+        These are still draft-only rows: no full-context state/KV transfer,
+        no publication to the trie and no FINAL authorization. An unresolved
+        longer committed key blocks weaker aliases just as in native backoff.
+        Exact future/overlay/committed rows were handled by lookup_topk first.
+        """
+        local_row, local_length = None, self.suffix_backoff - 1
+        if (self.suffix_local and self.allow_branch_overlay
+                and self.promote_topk and self.online_updates):
+            for entry in reversed(overlay):
+                context, candidate = entry[:2]
+                available = entry[2] if len(entry) == 3 else 0
+                if not candidate or (cycle is not None and cycle < available):
+                    continue
+                common = 0
+                for left, right in zip(reversed(key), reversed(context)):
+                    if left != right:
+                        break
+                    common += 1
+                # Scan newest first: equal specificity preserves the fresh row.
+                if common > local_length:
+                    local_row, local_length = candidate, common
+        committed_row, committed_length, blocked_length = None, 0, 0
+        for length in range(min(len(key), self.ngram - 1), self.suffix_backoff - 1, -1):
+            fallback = self._suffix_rows.get(key[-length:])
+            if fallback is None:
+                continue
+            if fallback[1] < self.suffix_min_support:
+                blocked_length = length
+            else:
+                committed_row, committed_length = fallback[0], length
+            break
+        if blocked_length and local_length < blocked_length:
+            if record:
+                self.suffix_cross_tier_blocked += 1
+            return proposal_result(None, None, evidence=evidence)
+        if local_row is not None and local_length >= committed_length:
+            if record:
+                self.suffix_local_hits += 1
+                self.suffix_cross_tier_local_wins += 1
+            return proposal_result(local_row, 'overlay_backoff', evidence=evidence,
+                matched_tokens=local_length, scope='suffix')
+        if committed_row is not None:
+            candidate = committed_row
+            if self.suffix_mix and committed_length > self.suffix_backoff:
+                alternatives = []
+                for length in range(committed_length - 1, self.suffix_backoff - 1, -1):
+                    other = self._suffix_rows.get(key[-length:])
+                    if other is not None and other[1] >= self.suffix_min_support:
+                        alternatives.append(other[0][0])
+                candidate = tuple(dict.fromkeys((candidate[0], *alternatives, *candidate[1:])))[:len(candidate)]
+            if record:
+                self.suffix_backoff_hits += 1
+                self.suffix_longest_hits += committed_length > self.suffix_backoff
+                self.suffix_match_tokens += committed_length
+                self.suffix_mixed_hits += candidate != committed_row
+                self.suffix_cross_tier_committed_wins += local_row is not None
+            return proposal_result(candidate, 'backoff', evidence=evidence,
+                matched_tokens=committed_length, scope='suffix')
+        return proposal_result(None, None, evidence=evidence)
 
     def commit(
         self, context: Sequence[int], q1_topk: Sequence[int], next_token: int,
         *, cycle: int | None = None,
     ) -> None:
         """Promote one final-committed q1 row, then insert its new n-gram."""
-        if self.future_logits is not None:
+        if (self.future_logits is not None or self.computed_logits is not None
+                or self.context_witness is not None):
             retained = tuple(map(int, context))
             offset = len(self.committed_tokens) - len(retained)
             if (not retained or offset < 0
@@ -276,7 +405,12 @@ class EchoQ1TwoTierMemory:
                 raise ValueError('future committed context origin changed within a request')
             # Validate before mutating either authoritative history or drafts.
             self._future_context_offset = offset
-            self.future_logits.prune(retained + (int(next_token),))
+            if self.future_logits is not None:
+                self.future_logits.prune(retained + (int(next_token),))
+            if self.computed_logits is not None:
+                self.computed_logits.prune(retained + (int(next_token),))
+            if self.context_witness is not None:
+                self.context_witness.prune(retained + (int(next_token),))
         self.committed_tokens.append(next_token)
         if not self.online_updates:
             return
@@ -285,6 +419,8 @@ class EchoQ1TwoTierMemory:
             row = tuple(dict.fromkeys(int(token) for token in q1_topk if int(token) >= 0))
             if row:
                 self._topk_by_context[key] = row
+                if self._topk_context_origins is not None:
+                    self._topk_context_origins[key] = tuple(context)
                 self._topk_by_context.move_to_end(key)
                 if cycle is not None:
                     for overlay_row, lookup_cycle in self._precommit_overlay_lookups.pop(
@@ -296,7 +432,9 @@ class EchoQ1TwoTierMemory:
                                 cycle - lookup_cycle
                             )
                 while len(self._topk_by_context) > self.max_context_rows:
-                    self._topk_by_context.popitem(last=False)
+                    evicted_key, _ = self._topk_by_context.popitem(last=False)
+                    if self._topk_context_origins is not None:
+                        self._topk_context_origins.pop(evicted_key, None)
                 if self.suffix_backoff and len(key) >= self.suffix_backoff:
                     lengths = (range(self.suffix_backoff, min(len(key), self.ngram - 1) + 1)
                                if self.suffix_longest else (self.suffix_backoff,))
@@ -332,6 +470,10 @@ class _MutableDraftNode:
     depth: int
     children: dict[int, "_MutableDraftNode"]
     source: str = "history"
+    cached_q1_rank: int | None = None
+    rank_source: str | None = None
+    draft_topk: tuple[int, ...] = ()
+    draft_topk_source: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -348,6 +490,7 @@ class ContextualRefillStats:
     max_depth: int = 0
     history_evicted_nodes: int = 0
     priority_overrides: int = 0
+    repair_statistics: tuple[tuple[str, int], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -358,6 +501,10 @@ class _DraftBufferData:
     attn_mask: list[list[int]]
     retrieve_indices: list[list[int]]
     node_sources: list[str]
+    node_cached_q1_ranks: tuple[int | None, ...] = ()
+    node_rank_sources: tuple[str | None, ...] = ()
+    node_draft_topk: tuple[tuple[int, ...], ...] = ()
+    node_draft_topk_sources: tuple[str | None, ...] = ()
 
 
 def refill_tree_with_context_logits(
@@ -374,8 +521,13 @@ def refill_tree_with_context_logits(
     max_depth: int | None = None,
     spine_reserve_nodes: int | None = None,
     collect_shape_stats: bool = False,
+    collect_rank_stats: bool = False,
     q1_priority: bool = False,
     reserve_policy: str = 'breadth',
+    shallow_repair_depth: int = 2,
+    repair_span: int = 3,
+    repair_min_tail: int = 2,
+    root_weak_tail: str = 'all',
 ) -> tuple[DraftBuffer, ContextualRefillStats]:
     """Fill unused history-tree slots from context-keyed q1 top-k rows.
 
@@ -391,10 +543,17 @@ def refill_tree_with_context_logits(
         raise ValueError("spine-first refill requires a verifiable depth cap")
     if q1_priority and not spine_first:
         raise ValueError("q1-priority refill requires a bounded spine layout")
-    if reserve_policy not in {'breadth', 'spread', 'continuation'}:
+    if reserve_policy not in {'breadth', 'spread', 'continuation', 'shallow', 'context_repair', 'root_cover', 'boundary'}:
         raise ValueError('unknown q1 reserve allocation policy')
+    if shallow_repair_depth < 1:
+        raise ValueError('shallow repair depth must be positive')
     if reserve_policy != 'breadth' and not q1_priority:
         raise ValueError('reserve allocation requires a protected q1 spine')
+    if reserve_policy == 'context_repair' and (breadth > 3 or repair_span < 1
+            or not 0 <= repair_min_tail < repair_span):
+        raise ValueError('context repair needs breadth <=3 and a bounded continuation gate')
+    if reserve_policy == 'root_cover' and (breadth > 3 or root_weak_tail not in {'all', 'context'}):
+        raise ValueError('root coverage needs breadth <=3 and a valid weak-tail policy')
     output_budget = max_nodes
     # CPU-only union scratch. Do not let a stale, already-budgeted history
     # chain prevent building the fresh q1 spine. Prune BEFORE GPU metadata or
@@ -403,6 +562,8 @@ def refill_tree_with_context_logits(
         max_nodes += int(max_depth)
 
     sentinel = _MutableDraftNode(-1, -1, {})
+    history_tails = {}
+    repair_statistics = {}
     history_clipped = False
     for path in buffer.candidates:
         values = tuple(map(int, path))
@@ -412,12 +573,14 @@ def refill_tree_with_context_logits(
             values = values[:max_depth]
             history_clipped = True
         parent = sentinel
-        for token in values:
+        for offset, token in enumerate(values):
             child = parent.children.get(token)
             if child is None:
                 child = _MutableDraftNode(token, parent.depth + 1, {})
                 parent.children[token] = child
             parent = child
+            if reserve_policy in {'context_repair', 'root_cover'}:
+                history_tails[id(child)] = max(history_tails.get(id(child), 0), len(values) - offset)
     if root_token not in sentinel.children:
         sentinel.children[root_token] = _MutableDraftNode(root_token, 0, {})
 
@@ -441,26 +604,65 @@ def refill_tree_with_context_logits(
     spine_added = 0
     priority_path = [root]
     priority_overrides = 0
+    repair_history_fallbacks = 0
     row_cache: dict[tuple[int, ...], tuple[tuple[int, ...] | None, str | None]] = {}
+    evidence_cache = {}
 
     def lookup(parent_context: tuple[int, ...]):
         nonlocal committed_hits, overlay_hits
         if spine_first and parent_context in row_cache:
             return row_cache[parent_context]
-        if current_cycle is None:
+        if reserve_policy == 'root_cover' and callable(getattr(memory, 'lookup_topk_evidence', None)):
+            evidence = memory.lookup_topk_evidence(parent_context, branch_overlay,
+                                                  current_cycle=current_cycle)
+            evidence_cache[parent_context] = evidence
+            row, source = evidence.row, evidence.source
+        elif current_cycle is None:
             row, source = memory.lookup_topk(parent_context, branch_overlay)
         else:
             row, source = memory.lookup_topk(
                 parent_context, branch_overlay, current_cycle=current_cycle
             )
         if row is not None:
-            if source in {"overlay", "overlay_backoff", "future"}:
+            if source in {"overlay", "overlay_backoff", "future", "computed", "witness"}:
                 overlay_hits += 1
             else:
                 committed_hits += 1
         if spine_first:
             row_cache[parent_context] = row, source
         return row, source
+
+    def lookup_evidence(parent_context):
+        row, source = lookup(parent_context)
+        if parent_context not in evidence_cache:
+            # Third-party/legacy memories have no span/origin metadata. Do
+            # NOT label their overlay as complete context or their backoff as
+            # a supported multi-token suffix. Never issue a second lookup.
+            scope = ('suffix' if source in {'backoff', 'overlay_backoff', 'witness'} else
+                     'context_key' if row else 'none')
+            evidence_cache[parent_context] = Q1TopKEvidence(
+                tuple(row) if row else None, source, 0, scope)
+        return evidence_cache[parent_context]
+
+    def annotate_ranks(parent, row, source):
+        # Diagnostic metadata only: no lookup beyond rows already used by
+        # the builder. 0 means outside this cached top-k; None means unknown.
+        # A suffix-backoff rank is NOT an exact-context verifier logits rank.
+        if collect_rank_stats and row is not None:
+            # Snapshot BEFORE stage_path/commit can promote this verifier's
+            # fresh readout. A post-verification lookup would make every
+            # greedy bonus appear rank 1 and hide proposal coverage losses.
+            parent.draft_topk = tuple(map(int, row))
+            parent.draft_topk_source = source
+            ranks = {int(token): rank for rank, token in reversed(list(enumerate(row, 1)))}
+            for child in parent.children.values():
+                child.cached_q1_rank = ranks.get(child.token, 0)
+                child.rank_source = source
+
+    def choose_history(parent):
+        if not parent.children:
+            return None
+        return max(parent.children.values(), key=lambda child: history_tails.get(id(child), 0))
 
     def shape_stats(total_nodes: int) -> dict[str, int]:
         if not collect_shape_stats:
@@ -488,6 +690,11 @@ def refill_tree_with_context_logits(
             current = child
             current_context += (child.token,)
 
+        if reserve_policy in {'context_repair', 'root_cover'}:
+            # A history-backed main path remains the main path even when
+            # missing logits plus an admitted repair make it non-unique.
+            main_spine = {id(node) for node in priority_path if id(node) in selected}
+
         return {
             "initial_nodes": before,
             "main_spine_nodes": len(main_spine),
@@ -497,7 +704,7 @@ def refill_tree_with_context_logits(
             "max_depth": max((node.depth + 1 for node in all_nodes), default=0),
         }
 
-    if spine_first:
+    if spine_first and reserve_policy != 'root_cover':
         # A fixed-width tree earns its cost only if its likely path can reach
         # the block-commit depth. By default, keep four slots for alternatives;
         # the reserve is configurable for controlled shape ablations.
@@ -518,6 +725,12 @@ def refill_tree_with_context_logits(
                     priority_overrides += 1
             elif len(parent.children) == 1:
                 child_token = next(iter(parent.children))
+            elif reserve_policy == 'context_repair' and parent.children:
+                # Only follow an existing history edge. Preserve its longest
+                # known continuation when q1 evidence is absent, without
+                # inventing tokens or transferring any cached hidden/KV.
+                child_token = choose_history(parent).token
+                repair_history_fallbacks += 1
             else:
                 break
             child = parent.children.get(child_token)
@@ -526,17 +739,20 @@ def refill_tree_with_context_logits(
                     break
                 child = _MutableDraftNode(
                     child_token, parent.depth + 1, {},
-                    "branch_overlay" if source in {"overlay", "overlay_backoff", "future"} else "context_cache",
+                    "branch_overlay" if source in {"overlay", "overlay_backoff", "future", "computed", "witness"} else "context_cache",
                 )
                 parent.children[child_token] = child
                 current_nodes += 1
                 spine_added += 1
+            annotate_ranks(parent, row, source)
             parent = child
             parent_context += (child_token,)
             priority_path.append(child)
 
-    while work:
+    while work and reserve_policy not in {'context_repair', 'root_cover'}:
         parent, parent_context, parent_breadth, depth = work.popleft()
+        if reserve_policy == 'shallow':
+            parent_breadth = breadth if parent.depth < shallow_repair_depth else 1
         row, source = (
             (None, None)
             if max_depth is not None and parent.depth + 1 >= max_depth
@@ -556,7 +772,7 @@ def refill_tree_with_context_logits(
                         child_token,
                         parent.depth + 1,
                         {},
-                        "branch_overlay" if source in {"overlay", "overlay_backoff", "future"} else "context_cache",
+                        "branch_overlay" if source in {"overlay", "overlay_backoff", "future", "computed", "witness"} else "context_cache",
                     )
                     parent.children[child_token] = child
                     current_nodes += 1
@@ -569,9 +785,17 @@ def refill_tree_with_context_logits(
                         depth + 1,
                     ))
 
+        annotate_ranks(parent, row, source)
+
         # Historical children are already budgeted and may have their own
         # contextual q1 rows even when the root context has no cached row.
-        for child in parent.children.values():
+        historical_children = list(parent.children.values())
+        if reserve_policy == 'shallow' and parent.depth >= shallow_repair_depth:
+            # Deep history forks are not candidates in this layout. Do not
+            # walk their contexts simply to discard them during final pruning.
+            historical_children = ([parent.children[int(row[0])]] if row
+                and int(row[0]) in parent.children else historical_children[:1] if not row else [])
+        for child in historical_children:
             if id(child) not in scheduled:
                 scheduled.add(id(child))
                 work.append((
@@ -586,7 +810,102 @@ def refill_tree_with_context_logits(
         reserve = (min(4, output_budget // 4) if spine_reserve_nodes is None
                    else min(spine_reserve_nodes, output_budget - 1))
         selected = {id(node) for node in priority_path[:max(1, output_budget - reserve)]}
-        if reserve_policy != 'breadth':
+        if reserve_policy == 'root_cover':
+            from .context_repair import allocate_root_coverage
+            # Mandatory input root, then all requested root siblings, then
+            # continuations. No protected tail can displace root top-3.
+            selected = {id(root)}
+            plans, repair_statistics = allocate_root_coverage(root, root_context,
+                lookup_evidence, choose_history, budget=output_budget,
+                max_depth=int(max_depth), breadth=breadth, weak_tail=root_weak_tail)
+            for plan in plans:
+                parent = root
+                path = [root]
+                for step in plan.steps:
+                    child = parent.children.get(step.token)
+                    if child is None:
+                        child = _MutableDraftNode(step.token, parent.depth + 1, {},
+                            'branch_overlay' if step.source in {'overlay', 'overlay_backoff', 'future', 'computed', 'witness'}
+                            else 'context_cache')
+                        parent.children[step.token] = child
+                    annotate_ranks(parent, step.row, step.source)
+                    selected.add(id(child))
+                    parent = child
+                    path.append(child)
+                if plan is plans[0]:
+                    priority_path = path
+            for evidence in evidence_cache.values():
+                key = 'root_cover_lookup_' + evidence.kind
+                repair_statistics[key] = repair_statistics.get(key, 0) + 1
+            repair_statistics['root_cover_lookups'] = len(evidence_cache)
+        elif reserve_policy == 'context_repair':
+            from .context_repair import allocate_context_repairs
+            spine = []
+            ctx = root_context
+            for index, node in enumerate(priority_path):
+                if id(node) not in selected:
+                    break
+                if index:
+                    ctx += (node.token,)
+                spine.append((node, ctx))
+            plans, repair_statistics = allocate_context_repairs(spine, selected,
+                lookup, choose_history, budget=output_budget, max_depth=int(max_depth),
+                breadth=breadth, shallow_depth=shallow_repair_depth,
+                span=repair_span, min_tail=repair_min_tail)
+            for plan in plans:
+                parent = plan.parent
+                for step in plan.steps:
+                    child = parent.children.get(step.token)
+                    if child is None:
+                        child = _MutableDraftNode(step.token, parent.depth + 1, {},
+                            'branch_overlay' if step.source in {'overlay', 'overlay_backoff', 'future', 'computed', 'witness'}
+                            else 'context_cache')
+                        parent.children[step.token] = child
+                    annotate_ranks(parent, step.row, step.source)
+                    selected.add(id(child))
+                    parent = child
+            repair_statistics.update(repair_lookups=len(row_cache),
+                repair_spine_history_fallbacks=repair_history_fallbacks)
+        elif reserve_policy == 'boundary':
+            # One missing top-2 head per protected prefix, rather than two
+            # ranks at the same root or a guessed off-spine continuation.
+            # Protect the SAME spine/depth/width. Fresh exact-context rows
+            # win the second slot; otherwise cover the last expandable edge.
+            candidates = []
+            ctx = root_context
+            for index, parent in enumerate(priority_path):
+                if id(parent) not in selected:
+                    break
+                if index:
+                    ctx += (parent.token,)
+                if parent.depth + 1 >= int(max_depth):
+                    continue
+                row, source = lookup(ctx)
+                ranked = tuple(dict.fromkeys(int(t) for t in (row or ())[:2] if int(t) >= 0))
+                for rank, token in enumerate(ranked, 1):
+                    child = parent.children.get(token)
+                    if child is not None and id(child) in selected:
+                        continue
+                    score = (parent is not root, source not in ('computed', 'future'),
+                             -parent.depth, rank)
+                    candidates.append((score, parent, token, row, source))
+                    break
+            for _, parent, token, row, source in sorted(candidates, key=lambda c: c[0]):
+                if len(selected) >= output_budget:
+                    break
+                child = parent.children.get(token)
+                if child is None:
+                    child = _MutableDraftNode(token, parent.depth + 1, {},
+                        'branch_overlay' if source in {'overlay', 'overlay_backoff', 'future', 'computed', 'witness'}
+                        else 'context_cache')
+                    parent.children[token] = child
+                selected.add(id(child))
+                annotate_ranks(parent, row, source)
+                key = 'boundary_root_heads' if parent is root else 'boundary_frontier_heads'
+                repair_statistics[key] = repair_statistics.get(key, 0) + 1
+                key = 'boundary_exact_heads' if source in ('computed', 'future') else 'boundary_cached_heads'
+                repair_statistics[key] = repair_statistics.get(key, 0) + 1
+        elif reserve_policy != 'breadth':
             # Keep exactly the same protected spine. Allocate the remaining
             # slots from the ancestor-closed frontier, not shallow BFS order.
             # Lookup is causal and CPU-only; these drafts still need REAL q1
@@ -602,20 +921,32 @@ def refill_tree_with_context_logits(
                 contexts[id(node)] = (node, ctx)
             frontier = []
             serial = 0
+            rank_products = {node_id: 1 for node_id in protected}
 
             def offer(parent, parent_context):
                 nonlocal serial
                 if parent.depth + 1 >= int(max_depth):
                     return
                 row, source = lookup(parent_context)
-                ranked = list(dict.fromkeys(int(t) for t in (row or ())[:breadth] if int(t) >= 0))
+                limit = (breadth if parent.depth < shallow_repair_depth else 1) if reserve_policy == 'shallow' else breadth
+                ranked = list(dict.fromkeys(int(t) for t in (row or ())[:limit] if int(t) >= 0))
                 ranked.extend(t for t in parent.children if t not in ranked)
+                if reserve_policy == 'shallow':
+                    ranked = ranked[:limit]
                 for rank, token in enumerate(ranked):
                     child = parent.children.get(token)
                     if child is not None and id(child) in selected:
                         continue
                     off_spine = id(parent) not in protected
-                    if reserve_policy == 'spread':
+                    if reserve_policy == 'shallow':
+                        # Expand only layers 1/2; defer later top-1 tails until
+                        # shallow repair coverage is allocated. Products keep
+                        # a backup's likely continuation ahead of a low-rank
+                        # nested fork. No probabilities or hidden/KV aliases.
+                        product = rank_products[id(parent)] * (rank + 1)
+                        score = (int(parent.depth + 1 > shallow_repair_depth),
+                                 product, parent.depth, serial)
+                    elif reserve_policy == 'spread':
                         # First backup at several main-spine positions before
                         # allocating deeper backups or backup continuations.
                         score = (int(off_spine), rank, parent.depth, serial)
@@ -624,20 +955,23 @@ def refill_tree_with_context_logits(
                         # before opening a second independent backup root.
                         score = (0 if off_spine and rank == 0 else 1,
                                  rank, parent.depth, serial)
-                    frontier.append((score, parent, parent_context, token, source))
+                    frontier.append((score, parent, parent_context, token, source, rank + 1))
                     serial += 1
 
             for node, ctx in tuple(contexts.values()):
                 offer(node, ctx)
             while frontier and len(selected) < output_budget:
                 best = min(range(len(frontier)), key=lambda i: frontier[i][0])
-                _, parent, ctx, token, source = frontier.pop(best)
+                _, parent, ctx, token, source, proposal_rank = frontier.pop(best)
                 child = parent.children.get(token)
                 if child is None:
                     child = _MutableDraftNode(token, parent.depth + 1, {},
-                        'branch_overlay' if source in {'overlay', 'overlay_backoff', 'future'} else 'context_cache')
+                        'branch_overlay' if source in {'overlay', 'overlay_backoff', 'future', 'computed', 'witness'} else 'context_cache')
                     parent.children[token] = child
+                cached_row, cached_source = row_cache.get(ctx, (None, None))
+                annotate_ranks(parent, cached_row, cached_source)
                 selected.add(id(child))
+                rank_products[id(child)] = rank_products.get(id(parent), 1) * proposal_rank
                 offer(child, ctx + (token,))
         queue = deque([(root, root_context)])
         visited = []
@@ -645,6 +979,9 @@ def refill_tree_with_context_logits(
             parent, parent_context = queue.popleft()
             visited.append(parent)
             row, _ = row_cache.get(parent_context, (None, None))
+            if reserve_policy in {'context_repair', 'root_cover'}:
+                cached_row, cached_source = row_cache.get(parent_context, (None, None))
+                annotate_ranks(parent, cached_row, cached_source)
             ordered = list(parent.children.values())
             if row:
                 rank = {int(token): position for position, token in reversed(list(enumerate(row)))}
@@ -660,7 +997,25 @@ def refill_tree_with_context_logits(
         spine_added = sum(node.source != 'history' for node in priority_path if id(node) in selected)
     shape = shape_stats(current_nodes)
     if current_nodes == before and not history_clipped and not q1_priority:
-        return buffer, ContextualRefillStats(
+        result = buffer
+        if collect_rank_stats:
+            # Keep ORIGINAL serialization/tie-breaking when refill was a
+            # no-op. Reflattening could reorder equally long history paths.
+            original_nodes = {}
+            for indices, values in zip(buffer.retrieve_indices, buffer.candidates, strict=True):
+                parent = sentinel
+                for index, token in zip(indices, values, strict=True):
+                    parent = parent.children[int(token)]
+                    original_nodes[int(index)] = parent
+            ranked_nodes = [original_nodes[index] for index in range(len(buffer.tree_candidates))]
+            result = _DraftBufferData(buffer.tree_candidates, buffer.position_ids,
+                buffer.candidates, buffer.attn_mask, buffer.retrieve_indices,
+                list(getattr(buffer, 'node_sources', ['history'] * len(ranked_nodes))),
+                tuple(node.cached_q1_rank for node in ranked_nodes),
+                tuple(node.rank_source for node in ranked_nodes),
+                tuple(node.draft_topk for node in ranked_nodes),
+                tuple(node.draft_topk_source for node in ranked_nodes))
+        return result, ContextualRefillStats(
             added_nodes=0,
             cache_hits=committed_hits,
             overlay_hits=overlay_hits,
@@ -708,6 +1063,10 @@ def refill_tree_with_context_logits(
         attn_mask=masks,
         retrieve_indices=paths,
         node_sources=[node.source for node in nodes],
+        node_cached_q1_ranks=tuple(node.cached_q1_rank for node in nodes) if collect_rank_stats else (),
+        node_rank_sources=tuple(node.rank_source for node in nodes) if collect_rank_stats else (),
+        node_draft_topk=tuple(node.draft_topk for node in nodes) if collect_rank_stats else (),
+        node_draft_topk_sources=tuple(node.draft_topk_source for node in nodes) if collect_rank_stats else (),
     )
     return result, ContextualRefillStats(
         added_nodes=(sum(node.source != 'history' for node in nodes) if q1_priority
@@ -717,6 +1076,7 @@ def refill_tree_with_context_logits(
         spine_added_nodes=spine_added,
         history_evicted_nodes=evicted,
         priority_overrides=priority_overrides,
+        repair_statistics=tuple(repair_statistics.items()),
         **shape,
     )
 
@@ -1143,6 +1503,10 @@ class EchoQ1Tree:
     ancestor_mask: tuple[tuple[bool, ...], ...]
     paths: tuple[tuple[int, ...], ...]
     sources: tuple[str, ...] = ()
+    cached_q1_ranks: tuple[int | None, ...] = ()
+    rank_sources: tuple[str | None, ...] = ()
+    draft_topk: tuple[tuple[int, ...], ...] = ()
+    draft_topk_sources: tuple[str | None, ...] = ()
 
     @classmethod
     def from_chain(cls, tokens: Sequence[int]) -> "EchoQ1Tree":
@@ -1171,10 +1535,22 @@ class EchoQ1Tree:
         candidates = tuple(tuple(map(int, row)) for row in buffer.candidates)
         count = len(tokens)
         sources = tuple(getattr(buffer, "node_sources", ("history",) * count))
+        cached_ranks = tuple(getattr(buffer, "node_cached_q1_ranks", ()))
+        rank_sources = tuple(getattr(buffer, "node_rank_sources", ()))
+        draft_topk = tuple(tuple(map(int, row)) for row in getattr(buffer, 'node_draft_topk', ()))
+        draft_sources = tuple(getattr(buffer, 'node_draft_topk_sources', ()))
         if not count or tokens[0] != root_token or len(depths) != count:
             raise ValueError("ECHO tree must start with the requested root token")
         if len(sources) != count:
             raise ValueError("ECHO tree node sources do not align with tokens")
+        if cached_ranks and (len(cached_ranks) != count or any(
+                rank is not None and (not isinstance(rank, int) or rank < 0) for rank in cached_ranks)):
+            raise ValueError("ECHO tree cached q1 ranks do not align with tokens")
+        if rank_sources and len(rank_sources) != count:
+            raise ValueError("ECHO tree rank sources do not align with tokens")
+        if ((draft_topk and len(draft_topk) != count)
+                or (draft_sources and len(draft_sources) != count)):
+            raise ValueError('ECHO tree draft top-k snapshots do not align with tokens')
         allowed_sources = {"history", "context_cache", "branch_overlay"}
         if any(source not in allowed_sources for source in sources):
             raise ValueError("ECHO tree contains an unknown draft source")
@@ -1197,7 +1573,7 @@ class EchoQ1Tree:
                     raise ValueError("ECHO retrieval path disagrees with tree tokens")
                 if any(not mask[node][parent] for parent in path[:depth]):
                     raise ValueError("ECHO retrieval path crosses a sibling branch")
-        return cls(tokens, depths, mask, paths, sources)
+        return cls(tokens, depths, mask, paths, sources, cached_ranks, rank_sources, draft_topk, draft_sources)
 
     @property
     def node_count(self) -> int:

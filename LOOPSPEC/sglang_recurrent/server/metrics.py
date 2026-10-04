@@ -10,6 +10,8 @@ def log_decode_metrics(
     decode_tokens: int,
     decode_seconds: float,
     loopspec_stats: Mapping[str, int] | None = None,
+    *,
+    request_id: str | None = None,
 ) -> None:
     """Emit one generation_metrics JSON log.
 
@@ -17,8 +19,10 @@ def log_decode_metrics(
     completion token; callers measure that interval. loopspec_stats optionally
     supplies the LoopSpec executor's integer counters (None for baseline).
     Counter consistency is checked by the offline result parser, not here.
+    request_id correlates an HTTP response with its potentially delayed log;
+    it does not participate in model execution or verification authority.
     """
-    metrics: dict[str, int | float | None] = {
+    metrics: dict[str, int | float | str | None] = {
         "decode_seconds": decode_seconds,
         "decode_tokens": decode_tokens,
         # No generated decode tokens or a nonpositive duration means no rate.
@@ -29,6 +33,8 @@ def log_decode_metrics(
             else None
         ),
     }
+    if request_id is not None:
+        metrics["request_id"] = request_id
 
     if (
         loopspec_stats is not None
@@ -40,7 +46,7 @@ def log_decode_metrics(
                 metrics[key] = value
     elif loopspec_stats is not None:
         for key, value in loopspec_stats.items():
-            if key.startswith(('q1_tree_survival_', 'q1_tree_continuous_', 'q1_tree_ancestor_', 'q1_tree_root_', 'q1_tree_coverage_', 'q1_tree_sibling_', 'q1_sibling_cache_', 'q1_materialize_', 'joint_core_', 'joint_post_', 'committed_', 'ordinary_conflict_', 'ordinary_causal_')):
+            if key.startswith(('q1_tree_survival_', 'q1_tree_continuous_', 'q1_tree_ancestor_', 'q1_tree_root_', 'q1_tree_anchor_', 'q1_tree_coverage_', 'q1_tree_sibling_', 'q1_sibling_cache_', 'q1_repair_coverage_', 'q1_materialize_', 'joint_core_', 'joint_post_', 'committed_', 'ordinary_conflict_', 'ordinary_causal_', 'ordinary_repair_')):
                 metrics[key] = value
         # First-stage acceptances are all verifications minus rejections.
         # A first-stage rejection skips q2 when no second proposal is verified;

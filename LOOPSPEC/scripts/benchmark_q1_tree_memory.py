@@ -19,6 +19,7 @@ import subprocess
 import time
 import urllib.error
 import urllib.request
+import uuid
 from pathlib import Path
 
 
@@ -59,16 +60,71 @@ def ready(url: str) -> bool:
         return False
 
 
-def metrics_from_log(path: Path, count: int) -> list[dict]:
-    rows = [
-        json.loads(match.group(1))
-        for match in re.finditer(
-            r"generation_metrics (\{[^\n]*\})", path.read_text(errors="replace")
-        )
-    ]
-    if len(rows) < count:
-        raise RuntimeError(f"only {len(rows)} metrics rows for {count} requests: {path}")
-    return rows[-count:]
+def metrics_from_log(path: Path, count: int, *, request_ids=None,
+                     timeout: float = 10, poll: float = 0.05) -> list[dict]:
+    """Match completed requests by identity, tolerating delayed log publication.
+
+    A response can arrive before its final diagnostic log is serialized. A
+    warmup row can make the row count look sufficient even while that log is
+    missing. The legacy count-only form is retained for POST-EXIT audits, not
+    for attaching live benchmark metrics.
+    """
+    if count < 0 or timeout < 0 or poll <= 0:
+        raise ValueError("nonnegative count/timeout and positive poll required")
+    expected = list(request_ids) if request_ids is not None else None
+    if expected is not None and (len(expected) != count or len(set(expected)) != count
+            or any(not isinstance(rid, str) or not rid for rid in expected)):
+        raise ValueError("request IDs must be nonempty, unique and match the record count")
+    if count == 0:
+        return []
+    deadline = time.monotonic() + timeout
+    while True:
+        rows = []
+        content = path.read_text(errors="replace") if path.exists() else ""
+        for line in content.splitlines(keepends=True):
+            match = re.search(r"generation_metrics (\{[^\n]*\})", line)
+            if match is None:
+                continue
+            try:
+                rows.append(json.loads(match.group(1)))
+            except json.JSONDecodeError:
+                if line.endswith("\n"):
+                    raise  # A malformed complete row is not a publication race.
+                continue
+        if expected is None:
+            if len(rows) < count:
+                raise RuntimeError(f"only {len(rows)} metrics rows for {count} requests: {path}")
+            return rows[-count:]
+        by_id = {}
+        wanted = set(expected)
+        for row in rows:
+            rid = row.get("request_id")
+            if rid not in wanted:
+                continue
+            if rid in by_id:
+                raise RuntimeError(f"duplicate generation metrics for request {rid}: {path}")
+            by_id[rid] = row
+        missing = [rid for rid in expected if rid not in by_id]
+        if not missing:
+            return [by_id[rid] for rid in expected]
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise RuntimeError(f"missing generation metrics for request IDs {missing}: {path}")
+        time.sleep(min(poll, remaining))
+
+
+def attach_metrics(records, rows):
+    """Reject shifted or cross-request accounting before publishing a result."""
+    for record, metrics in zip(records, rows, strict=True):
+        if record.get("request_id") != metrics.get("request_id") or not record.get("request_id"):
+            raise RuntimeError("generation metrics request identity does not match the response")
+        completion = record.get("completion_tokens")
+        output_ids = record.get("output_ids")
+        if completion is None or (output_ids is not None and len(output_ids) != completion):
+            raise RuntimeError("completion token count does not match returned output IDs")
+        if metrics.get("decode_tokens") != max(0, completion - 1):
+            raise RuntimeError("decode token count does not match this request's completion")
+        record["metrics"] = metrics
 
 
 def first_output_id_mismatch(reference: list[int], candidate: list[int]) -> int | None:
@@ -794,6 +850,7 @@ def main() -> None:
                     for prompt_id, prompt in prompt_items:
                         for length in args.lengths:
                             payload = {
+                                "rid": "echo-q1-" + uuid.uuid4().hex,
                                 "sampling_params": {
                                     "max_new_tokens": length, "temperature": 0,
                                     "ignore_eos": not args.respect_eos,
@@ -811,8 +868,11 @@ def main() -> None:
                                 payload["return_prompt_token_ids"] = True
                             started = time.perf_counter()
                             response = http_json(url + "/generate", payload, timeout=args.request_timeout)
+                            if response.get("meta_info", {}).get("id") != payload["rid"]:
+                                raise RuntimeError("server response changed the benchmark request identity")
                             output_text = response.get("text", "")
                             record = {
+                                "request_id": payload["rid"],
                                 "round": repeat, "prompt_id": prompt_id, "length": length,
                                 "wall_seconds": time.perf_counter() - started,
                                 "completion_tokens": response.get("meta_info", {}).get("completion_tokens"),
@@ -838,9 +898,9 @@ def main() -> None:
                                 f"completion={record['completion_tokens']} wall={record['wall_seconds']:.2f}s",
                                 flush=True,
                             )
-                rows = metrics_from_log(mode_dir / "server.log", len(records))
-                for record, metrics in zip(records, rows, strict=True):
-                    record["metrics"] = metrics
+                rows = metrics_from_log(mode_dir / "server.log", len(records),
+                    request_ids=[record["request_id"] for record in records])
+                attach_metrics(records, rows)
                 all_results[mode] = records
                 (mode_dir / "requests.json").write_text(
                     json.dumps(records, ensure_ascii=False, indent=2)

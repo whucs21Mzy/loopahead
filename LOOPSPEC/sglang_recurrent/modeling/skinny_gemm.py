@@ -41,7 +41,8 @@ def _reduce(p, bias, out, TOTAL: tl.constexpr, N: tl.constexpr,
     tl.store(out + index, value, mask=index < TOTAL)
 
 
-def skinny_linear(x, weight, bias=None, *, splits=8, block_cols=128, block_k=64):
+def skinny_linear(x, weight, bias=None, *, splits=8, block_cols=128, block_k=64,
+                  single_pass=True):
     if (x.ndim != 2 or weight.ndim != 2 or not x.is_cuda or x.device != weight.device
             or x.dtype not in (torch.bfloat16, torch.float16) or x.dtype != weight.dtype
             or x.shape[1] != weight.shape[1] or not x.is_contiguous() or not weight.is_contiguous()
@@ -51,8 +52,17 @@ def skinny_linear(x, weight, bias=None, *, splits=8, block_cols=128, block_k=64)
     n = weight.shape[0]
     if bias is not None and (bias.shape != (n,) or bias.device != x.device):
         raise ValueError('skinny GEMM bias shape/device mismatch')
-    partial = torch.empty((splits, m, n), device=x.device, dtype=torch.float32)
     output = torch.empty((m, n), device=x.device, dtype=x.dtype)
+    if m == 0 or n == 0:
+        return output
+    if splits == 1 and bias is None and single_pass:
+        # Same dot/accumulation tiles, but narrow directly from the FP32
+        # accumulator. No FP32 scratch tensor and no one-element reduction.
+        _partial[(triton.cdiv(m, 16), triton.cdiv(n, block_cols), 1)](
+            x, weight, output, m, n, k, x.stride(0), weight.stride(0),
+            16, block_cols, block_k, 1, num_warps=4)
+        return output
+    partial = torch.empty((splits, m, n), device=x.device, dtype=torch.float32)
     _partial[(triton.cdiv(m, 16), triton.cdiv(n, block_cols), splits)](
         x, weight, partial, m, n, k, x.stride(0), weight.stride(0),
         16, block_cols, block_k, splits, num_warps=4)

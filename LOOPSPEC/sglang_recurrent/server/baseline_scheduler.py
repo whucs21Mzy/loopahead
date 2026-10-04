@@ -69,10 +69,11 @@ def _install_generation_metrics(
 
             # Without a measured decode interval, report zero tokens/time.
             if started_at is None or output_token_count <= 1:
-                log_decode_metrics(scheduler_module.logger, 0, 0.0)
+                log_decode_metrics(scheduler_module.logger, 0, 0.0, request_id=req.rid)
             else:
                 # Count through the stop boundary, excluding the first token.
-                log_decode_metrics(scheduler_module.logger, output_token_count - 1, finished_at - started_at)
+                log_decode_metrics(scheduler_module.logger, output_token_count - 1,
+                    finished_at - started_at, request_id=req.rid)
 
             req._generation_metrics_logged = True
 

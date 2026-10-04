@@ -5,6 +5,7 @@ alone settle cohorts. Pruned branches and EOS-censored suffixes are different.
 No tensor access, stream wait, or model forward is performed here.
 """
 from dataclasses import dataclass
+from .tree_structure import TreeStructureAccounting
 
 
 def ancestor_evidence(root, lanes, second_stage, *, committed_length=None):
@@ -109,6 +110,7 @@ class TreeCohort:
     reused: set | None = None
     final_reused: int = 0
     outcome: str = "pending"
+    structure: dict | None = None
 
 
 class TreeSurvivalLedger:
@@ -119,9 +121,10 @@ class TreeSurvivalLedger:
     A selected root can still have an uncommitted suffix at EOS. Full-context
     comparison prevents identical tokens on different ancestors being merged.
     """
-    def __init__(self, keep_records=False):
+    def __init__(self, keep_records=False, collect_structure=False):
         self.active = []
         self.records = [] if keep_records else None
+        self.structure = TreeStructureAccounting() if collect_structure else None
         self.counts = dict(calls=0, root_selected=0, ancestor_lost=0, suffix_lost=0,
                            complete=0, censored=0, path_nodes=0, final_nodes=0,
                            cache_used_nodes=0, final_cache_used_nodes=0,
@@ -135,12 +138,13 @@ class TreeSurvivalLedger:
         band = '0' if length == 0 else '1' if length == 1 else '2_3' if length < 4 else '4_7' if length < 8 else 'ge8'
         self.counts[prefix + '_len_' + band] += 1
 
-    def add(self, lane, tokens, width, evidence, *, next_token=None):
+    def add(self, lane, tokens, width, evidence, *, next_token=None, selections=()):
         tokens = tuple(tokens)
         if not tokens or tokens[0] != lane.token or not lane.context or lane.context[-1] != lane.token:
             raise RuntimeError("tree cohort root mismatch")
         self.active.append(TreeCohort(lane.branch, lane.context, tokens, width, evidence,
-                                      next_token=next_token, reused=set()))
+                                      next_token=next_token, reused=set(),
+                                      structure=self.structure.add(selections, tokens) if self.structure else None))
         self.counts['calls'] += 1
         self.counts['path_nodes'] += len(tokens)
         self._count_length('local', len(tokens))
@@ -151,25 +155,42 @@ class TreeSurvivalLedger:
 
     def cache_used(self, lane):
         for row in self.active:
+            graft = row.evidence.get('root_graft')
+            if graft is not None and getattr(lane.prefetched_q1, 'coverage_cohort', None) != (
+                    row.branch, graft['root_index']):
+                continue
             offset = len(lane.context) - len(row.context)
             if (0 <= offset < len(row.tokens) and offset not in row.reused
                     and lane.context == self.path_context(row, offset)):
                 row.reused.add(offset)
                 self.counts['cache_used_nodes'] += 1
+                if row.structure is not None:
+                    self.structure.cache_used(row.structure, offset)
 
-    def _finish(self, row, outcome):
+    def _finish(self, row, outcome, *, actual=None):
         row.outcome = outcome
+        graft = row.evidence.get('root_graft')
+        if graft is not None:
+            used = (len(row.tokens) > 1 and row.tokens[1] == graft['token']
+                    and row.final_nodes > 1 and 1 in row.reused)
+            for key, value in (('finished', 1), ('added_cached_final_inputs', used),
+                               ('novel_cached_final_inputs', used and graft['new_q1_evidence'])):
+                metric = 'root_graft_' + key
+                self.counts[metric] = self.counts.get(metric, 0) + value
         self.counts[outcome] += 1
         self._count_length('final', row.final_nodes)
         self.counts['final_nonroot_nodes'] += max(0, row.final_nodes - 1)
         self.counts['final_chains_ge3'] += row.final_nodes >= 3
+        if row.structure is not None:
+            self.structure.finish(row.structure, outcome, row.final_nodes,
+                                  root_context=row.context, actual=actual)
         if self.records is not None:
             self.records.append(dict(branch=row.branch, root_context=list(row.context),
                 path_tokens=list(row.tokens), graph_width=row.width, evidence=row.evidence,
                 next_token=row.next_token,
                 root_selected=row.root_selected, final_nodes=row.final_nodes,
                 cache_used_offsets=sorted(row.reused), final_cache_used_nodes=row.final_reused,
-                outcome=outcome))
+                outcome=outcome, **({'structure': row.structure} if row.structure is not None else {})))
 
     def committed(self, lane, token):
         actual = lane.context + (int(token),)
@@ -196,12 +217,15 @@ class TreeSurvivalLedger:
                 if offset in row.reused:
                     row.final_reused += 1
                     self.counts['final_cache_used_nodes'] += 1
+                if row.structure is not None:
+                    self.structure.final(row.structure, offset, reused=offset in row.reused,
+                                         prediction=prediction, token=int(token))
             if row.final_nodes == len(row.tokens):
                 self._finish(row, 'complete')
                 continue
             length = min(len(actual), len(expected))
             if actual[:length] != expected[:length]:
-                self._finish(row, 'suffix_lost' if row.root_selected else 'ancestor_lost')
+                self._finish(row, 'suffix_lost' if row.root_selected else 'ancestor_lost', actual=actual)
                 continue
             if not row.root_selected and len(actual) >= len(row.context):
                 row.root_selected = True
@@ -215,7 +239,10 @@ class TreeSurvivalLedger:
         self.active = []
 
     def metrics(self):
-        return {'q1_tree_survival_' + k: v for k, v in self.counts.items()}
+        metrics = {'q1_tree_survival_' + k: v for k, v in self.counts.items()}
+        if self.structure is not None:
+            metrics.update(self.structure.metrics())
+        return metrics
 
 
 def capture_tree_widths(max_nodes, configured, adaptive=False):

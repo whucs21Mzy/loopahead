@@ -11,6 +11,7 @@ import time
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from copy import copy
 from dataclasses import dataclass
+from typing import Any
 
 import torch
 
@@ -371,6 +372,10 @@ class PendingQ1TreeVerification:
     joint_sums: object = None
     joint_ouro: bool = False
     joint_post_inline: bool = False
+    computed_anchor: Any = None  # CPU receipt; never part of GPU tree rows.
+    native_tail_segments: tuple = ()  # Completed tail tasks; all cost is counted.
+    frontier_cohort_id: int | None = None  # Read-only CPU proposal attribution.
+    root_graft_receipt: dict | None = None  # Pre-verification fixed-budget repair.
 
 
 class RecurrentRequest:
@@ -1546,9 +1551,17 @@ class RecurrentRequest:
     def finish_q1_tree(self, pending: PendingQ1TreeVerification) -> Q1TreeVerification:
         """Read the accepted path after concurrent q2/final role work is queued."""
         self.queue_q1_tree_selection(pending)
+        joint = getattr(self.runner.decode_cuda_graph_runner, 'ouro_joint_core', None)
+        probe = getattr(joint, 'fixed_state_probe', None)
+        readiness = (dict(model_ready_at_first_consume=pending.model_done.query(),
+                          selection_ready_at_first_consume=pending.done.query())
+                     if probe is not None else None)
         wait_started = time.perf_counter()
         pending.done.synchronize()
-        pending.host_wait_seconds += time.perf_counter() - wait_started
+        wait_seconds = time.perf_counter() - wait_started
+        pending.host_wait_seconds += wait_seconds
+        if probe is not None:
+            probe.record_consumer(pending, readiness, wait_seconds*1000)
         self._trace_q1_tree_singleton_decode(pending)
         tree = pending.tree
         max_accept = pending.max_accept
@@ -1591,14 +1604,22 @@ class RecurrentRequest:
             sibling_cache = getattr(self, 'q1_sibling_cache', None)
             sibling_slots = set()
             if sibling_cache is not None:
-                from .q1_sibling_cache import SiblingState, sibling_candidates
+                from .q1_sibling_cache import SiblingState, sibling_candidates, repair_sibling_candidates
                 snapshot_total = sibling_cache.begin_span('snapshot_total')
                 root = pending.future_root_lane
                 predictions = pending.sibling_predictions.tolist()
-                candidates = sibling_candidates(root, tree, nodes,
-                    predictions if sibling_cache.suffix else None)[:sibling_cache.capacity]
+                if sibling_cache.scope == 'repair':
+                    candidates = repair_sibling_candidates(root, tree, nodes, predictions,
+                        future_topk, maximum=min(sibling_cache.per_tree, sibling_cache.capacity),
+                        layout=sibling_cache.layout)
+                    sibling_cache.counts['selective_calls'] += 1
+                    sibling_cache.counts['selective_candidates'] += len(candidates)
+                else:
+                    candidates = sibling_candidates(root, tree, nodes,
+                        predictions if sibling_cache.suffix else None)[:sibling_cache.capacity]
                 if candidates and not future_topk:
                     raise RuntimeError('sibling cache needs all computed q1 top-k rows')
+                pending.sibling_retained_candidates = tuple(candidates)
                 if candidates:
                     snapshot_span = sibling_cache.begin_span('snapshot_gather', gpu=True)
                     indices = torch.tensor([node for _, _, node in candidates],
@@ -1613,7 +1634,9 @@ class RecurrentRequest:
                     sibling_slots.update(slot for _, _, slot in roles)
                     sibling_cache.add(SiblingState(root.branch, index, context,
                         tree.tokens[node], predictions[node], future_topk[node], snapshots[row], injected[row], roles,
-                        getattr(pending, 'sibling_cycle', 0)))
+                        getattr(pending, 'sibling_cycle', 0),
+                        repair_tail=(sibling_cache.chain and
+                            context != tuple(root.context) + tuple(path.tokens[1:index - root.index + 1]))))
                 sibling_cache.end_span(snapshot_total)
             bulk_materialize = getattr(self, 'q1_bulk_materialize', False)
             if bulk_materialize:
@@ -1652,7 +1675,7 @@ class RecurrentRequest:
                 path, hidden, topk, selected_by_role[("core", 0)],
                 injected=pending.reference_injected,
                 role_kv_slots=role_kv_slots,
-                future_topk=future_topk,
+                future_topk=() if getattr(pending, 'sibling_readback_only', False) else future_topk,
             )
         if pending.reference_mode:
             root_branch = pending.reference_root_branch

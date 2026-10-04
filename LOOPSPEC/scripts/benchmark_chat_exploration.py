@@ -139,6 +139,8 @@ def build_command(root, out, gpu, family, spec, *, rounds, ids, cap):
     manifest = root/f"{'ouro' if family == 'ouro' else 'raven'}{'_normalized' if spec.get('normalized') else ''}_prompts.json"
     rows = json.loads(manifest.read_text())
     opts[opts.index("--first")+1] = str(spec["K"])
+    if 'second' in spec:
+        opts[opts.index('--second')+1] = str(spec['second'])
     memory_fraction = float(spec.get("mem_fraction_static", 0.55))
     if not 0 < memory_fraction < 1:
         raise ValueError('benchmark memory fraction must be in (0, 1)')

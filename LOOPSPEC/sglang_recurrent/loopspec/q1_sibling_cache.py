@@ -52,6 +52,47 @@ def sibling_candidates(root, tree, accepted, predictions=None):
     return tuple(result)
 
 
+def repair_sibling_candidates(root, tree, accepted, predictions, topk, *, maximum=1,
+                              layout='heads'):
+    """Only computed top-2 corrections of the actual accepted q1 prefix.
+
+    A node's own readout must be retained too. This never promotes a guessed
+    continuation or increases the tree; earliest causal corrections win.
+    ``chain`` spends the same retention cap on that correction's already
+    computed own-argmax tail before a disconnected second correction head.
+    """
+    if (maximum < 1 or layout not in ('heads', 'chain')
+            or len(predictions) != len(tree.tokens) or len(topk) != len(tree.tokens)):
+        raise ValueError('selective sibling selection needs aligned actual readouts')
+    parents = {root.index + offset: node for offset, node in enumerate(accepted)}
+    selected = []
+    for index, context, node in sibling_candidates(root, tree, accepted):
+        source = parents[index]
+        alternate = next((int(t) for t in dict.fromkeys(topk[source][:2])
+                          if int(t) != predictions[source]), None)
+        if alternate is not None and tree.tokens[node] == alternate:
+            selected.append((index, context, node))
+    if layout == 'heads':
+        return tuple(selected[:maximum])
+    edges = {child: parent for path in tree.paths for parent, child in zip(path, path[1:])}
+    result = []
+    for index, context, node in selected:
+        result.append((index, context, node))
+        while len(result) < maximum:
+            children = [child for child, parent in edges.items()
+                        if parent == node and tree.tokens[child] == predictions[node]]
+            if not children:
+                break
+            if len(children) != 1:
+                raise ValueError('ambiguous computed repair continuation')
+            context += (tree.tokens[node],)
+            index, node = index + 1, children[0]
+            result.append((index, context, node))
+        if len(result) >= maximum:
+            break
+    return tuple(result)
+
+
 @dataclass
 class SiblingState:
     root_branch: int
@@ -64,6 +105,7 @@ class SiblingState:
     injected: object
     roles: tuple
     cycle: int
+    repair_tail: bool = False
 
     @property
     def key(self):
@@ -71,10 +113,22 @@ class SiblingState:
 
 
 class Q1SiblingCache:
-    def __init__(self, release, capacity=32, ttl=5, suffix=False, store_only=False, profile=False):
-        if capacity < 1 or ttl < 0:
+    def __init__(self, release, capacity=32, ttl=5, suffix=False, store_only=False, profile=False,
+                 scope='all', per_tree=1, causal=False, layout='heads'):
+        if (capacity < 1 or ttl < 0 or per_tree < 1 or scope not in ('all', 'repair')
+                or layout not in ('heads', 'chain')):
             raise ValueError('invalid sibling cache bounds')
+        if scope == 'repair' and suffix:
+            raise ValueError('selective repair retains correction heads, not full sibling suffixes')
+        if causal and scope != 'repair':
+            raise ValueError('computed causal forks require selective repair ownership')
+        if layout == 'chain' and scope != 'repair':
+            raise ValueError('bounded correction chains require selective repair ownership')
         self.release, self.capacity, self.ttl = release, capacity, ttl
+        self.scope, self.per_tree = scope, per_tree
+        self.causal = causal
+        self.layout = layout
+        self.chain = scope == 'repair' and layout == 'chain'
         self.suffix = suffix
         self.store_only, self.profile = store_only, profile
         self.entries, self.counts = OrderedDict(), Counter()
@@ -101,17 +155,18 @@ class Q1SiblingCache:
         self.counts[name + '_host_seconds'] += time.perf_counter() - started
         self.counts[name + '_calls'] += 1
 
-    def promoted(self, lane):
-        self.receipts[lane.branch] = (lane.index, tuple(lane.context))
+    def promoted(self, lane, *, repair_tail=False):
+        self.receipts[lane.branch] = (lane.index, tuple(lane.context), repair_tail)
 
     def committed(self, lane):
         # Installation is not success. Credit only the actual lane whose
         # fully-verified output was consumed by ordered submission.
         receipt = self.receipts.pop(lane.branch, None)
         if receipt is not None:
-            if receipt != (lane.index, tuple(lane.context)):
+            if receipt[:2] != (lane.index, tuple(lane.context)):
                 raise RuntimeError('promoted sibling changed context before final')
             self.counts['final_used'] += 1
+            self.counts['chain_tail_final_used'] += bool(receipt[2])
 
     def retain(self, lanes):
         alive = {lane.branch for lane in lanes}
@@ -143,6 +198,7 @@ class Q1SiblingCache:
             self._drop(entry.key, 'replaced')
         self.entries[entry.key] = entry
         self.counts['stored'] += 1
+        self.counts['chain_tail_stored'] += entry.repair_tail
         self.counts['retained_slots'] += len(entry.roles)
         while len(self.entries) > self.capacity:
             self._drop(next(iter(self.entries)), 'evicted')
@@ -171,6 +227,7 @@ class Q1SiblingCache:
             raise RuntimeError('sibling ownership was already consumed')
         del self.entries[entry.key]
         self.counts['reused'] += 1
+        self.counts['chain_tail_reused'] += entry.repair_tail
         self.counts['transferred_slots'] += len(entry.roles)
 
     def close(self):

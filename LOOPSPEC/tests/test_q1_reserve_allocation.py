@@ -34,7 +34,7 @@ def test_spread_and_continuation_preserve_spine_but_allocate_backups_differently
     assert (1, 101, 102) in continuation and (1, 2, 102) not in continuation
 
 
-@pytest.mark.parametrize('policy', ['breadth', 'spread', 'continuation'])
+@pytest.mark.parametrize('policy', ['breadth', 'spread', 'continuation', 'boundary'])
 @pytest.mark.parametrize('budget', [1, 2, 4, 8, 16])
 @pytest.mark.parametrize('depth', [1, 3, 6, 14])
 def test_ancestor_closure_and_cap_for_all_sizes(policy, budget, depth):
@@ -52,3 +52,27 @@ def test_ancestor_closure_and_cap_for_all_sizes(policy, budget, depth):
 def test_invalid_policy_rejected():
     with pytest.raises(ValueError, match='policy'):
         build('oracle')
+
+
+def test_boundary_covers_root_and_last_expandable_edge_not_a_guessed_tail():
+    tree, stats = build('boundary')
+    paths = [tuple(tree.tokens[i] for i in p) for p in tree.paths]
+    assert tree.node_count == 8 and (1,2,3,4,5,6) in paths
+    assert (1,101) in paths and (1,2,3,4,5,105) in paths
+    assert (1,101,102) not in paths
+    c=dict(stats.repair_statistics)
+    assert c['boundary_root_heads']==c['boundary_frontier_heads']==1
+
+
+def test_boundary_prefers_available_full_context_before_weak_deeper_alias():
+    class Evidence(Memory):
+        def lookup_topk(self,context,overlay,current_cycle=None):
+            row, _=super().lookup_topk(context,overlay,current_cycle)
+            return row, 'computed' if context[-1]==3 else 'overlay_backoff'
+    buffer,stats=refill_tree_with_context_logits(NS(candidates=[[1]]),root_token=1,
+        context=(90,1),memory=Evidence(),branch_overlay=(),current_cycle=3,
+        max_nodes=8,breadth=3,spine_first=True,max_depth=6,spine_reserve_nodes=2,
+        q1_priority=True,reserve_policy='boundary')
+    tree=EchoQ1Tree.from_buffer(buffer,1)
+    assert (1,2,3,103) in [tuple(tree.tokens[i] for i in p) for p in tree.paths]
+    assert dict(stats.repair_statistics)['boundary_exact_heads']==1

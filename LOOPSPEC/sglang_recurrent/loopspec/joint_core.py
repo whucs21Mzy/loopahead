@@ -183,6 +183,21 @@ class RavenJointCoreGraphs:
         _fill_tree_indices[(t,)](attn.req_to_token, batch.req_pool_indices[n:], shape.prefix,
             shape.cache[n:], shape.ancestors, shape.sums, attn.kv_indptr, attn.cuda_graph_kv_indices,
             n, t, attn.req_to_token.stride(0), triton.next_power_of_2(t))
+        self._forward_model(shape, mode)
+        if scatter:
+            copy_state_rows(shape.hidden, graph.recurrent_hidden_bank,
+                            values[MetadataRow.STATE_OUTPUT], gather=False)
+            shape.tree_hidden.copy_(shape.hidden[n:])
+        return RecurrentState(shape.hidden, batch.positions, shape.injected)
+
+    def _forward_model(self, shape, mode):
+        """Model and partition-save kernels, without timeline/state staging.
+
+        Kept as the same callable for production captures and fixed-state
+        diagnostic captures; this does not skip a layer or core iteration.
+        """
+        graph, n, t = self.graph, shape.normal, shape.tree
+        batch, attn = shape.batch, shape.attn
         metadata = attn.forward_metadata
         intervals = ((0, n + t),) if mode == 'joined' else ((0, n), (n, n + t))
         with forward_context(ForwardContext(attn_backend=attn)):
@@ -202,10 +217,6 @@ class RavenJointCoreGraphs:
                 # Save partitions before the next forward's output is reused.
                 shape.hidden[begin:end].copy_(state.hidden)
         attn.forward_metadata = metadata
-        if scatter:
-            copy_state_rows(shape.hidden, graph.recurrent_hidden_bank,
-                            values[MetadataRow.STATE_OUTPUT], gather=False)
-            shape.tree_hidden.copy_(shape.hidden[n:])
         return RecurrentState(shape.hidden, batch.positions, shape.injected)
 
     def execute(self, request, pending, cursors, views, tokens, slots):
@@ -237,6 +248,12 @@ class RavenJointCoreGraphs:
         shape.sums.copy_(pending.joint_sums)
         shape.prefix.fill_(prefix)
         shape.cache[n:].copy_(pending.joint_metadata[0 if ouro else stage + 1][2])
+        probe = getattr(self, 'fixed_state_probe', None)
+        if probe is not None:
+            probe.run(request, pending, shape, slots, reserved)
+        projection_probe = getattr(self, 'projection_probe', None)
+        if projection_probe is not None:
+            projection_probe.run(request, pending, shape, slots, reserved)
         if self.check and request.joint_core_calls == 1:
             output = self._compare(request, shape, slots, reserved, record[-1])
         else:

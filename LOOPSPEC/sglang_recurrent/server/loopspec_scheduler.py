@@ -412,10 +412,11 @@ def _run_request(
     decode_started_at = stats.pop("decode_started_at", None)
     # Retain LoopSpec statistics even without a decode interval.
     if decode_started_at is None or output_token_count <= 1:
-        log_decode_metrics(logger, 0, 0.0, stats)
+        log_decode_metrics(logger, 0, 0.0, stats, request_id=req.rid)
     else:
         # Decode timing excludes the first completion token.
-        log_decode_metrics(logger, output_token_count - 1, decode_finished_at - decode_started_at, stats)
+        log_decode_metrics(logger, output_token_count - 1, decode_finished_at - decode_started_at,
+            stats, request_id=req.rid)
 
 
 def _run_scheduler_loop(

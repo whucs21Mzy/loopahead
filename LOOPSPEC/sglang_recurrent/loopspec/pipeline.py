@@ -40,6 +40,7 @@ class PrefetchedQ1Node:
     role_kv_slots: tuple[tuple[str, int, int], ...] = ()
     coverage_cohort: tuple[int, int] | None = None
     coverage_root: bool | None = None
+    native_tail: bool = False  # Real own-context q1, not an automaton guess.
 
 
 @dataclass(frozen=True)
@@ -103,6 +104,15 @@ class PipelineLane:
     chain_overrode_native: bool = False  # Whether it differed from q1 argmax.
     chain_native_token: int | None = None  # Counterfactual q1 argmax for final verification.
     q1_alternates: tuple[AlternateDraft, ...] = ()
+    # Early top-2 inputs advance in normal graphs. Optional narrow tails are
+    # bounded by repair span and still require ordinary ordered FINAL.
+    q1_repair_dormant: bool = False
+    q1_repair_offered: bool = False
+    q1_repair_parked: bool = False  # Keep real q1 state/KV, not target progress.
+    q1_repair_depth: int = 0  # Zero for an alternative root; >0 for its narrow tail.
+    # Set ONLY after a checked transfer of a real own-context tree q1 row.
+    # Allows its causal fork (not just the parent's argmax) in equal-K batches.
+    q1_repair_computed_causal: bool = False
     # Tree verification may calculate several future q1 states at once, but
     # each token enters the LoopSpec wavefront only when its parent proposes it.
     prefetched_q1: PrefetchedQ1Node | None = None
@@ -135,6 +145,10 @@ class PipelineLane:
     # verification is still in flight. Only promoted after final selection.
     q1_block_bonus_q2: Any = None
     pending_q1_tree_max_accept: int = 0
+    # Metadata-only receipt for a live parent that has already completed q1.
+    # The parent stays in the ordinary wavefront; only this fresh child's tree
+    # rows run. No borrowed parent hidden state is installed on this lane.
+    q1_expansion_anchor: Any = None
     # Only the uncached tail born from consuming a multi-input q1 path gets
     # this marker. It is not inherited by ordinary children or alternatives.
     q1_continuation_inputs: int = 0
@@ -230,7 +244,8 @@ def _reuse_raven_q2_siblings(executor, following, parents, next_branch, limit):
     if not callable(reuse):
         return next_branch
     reserve = min(8, executor.schedule.max_rows // 4)
-    suffix = bool(getattr(getattr(executor, '_q1_sibling_cache', None), 'suffix', False))
+    cache = getattr(executor, '_q1_sibling_cache', None)
+    suffix = bool(getattr(cache, 'suffix', False) or getattr(cache, 'chain', False))
     promoted = set()
     # Newly born descendants may also have been verified by the same tree.
     # Only follow a parent actually promoted here; unrelated q1 lanes do not
@@ -264,16 +279,206 @@ def _reuse_raven_q2_siblings(executor, following, parents, next_branch, limit):
     return next_branch
 
 
+def _attach_ordinary_readout_cache(executor, parent, child):
+    """Hand off a tree's real next-input q1 state without resetting a lane.
+
+    A previously dormant owner may have completed a bonus-root tree. Restore
+    must transfer its selected suffix, not birth the same input cold again.
+    Leave stage-zero consumption to the shared cached-birth budget; this
+    helper neither advances target stages nor changes speculative authority.
+    """
+    if (getattr(executor, '_q1_tree_anchor_mode', 'off') not in ('repair', 'repair_early')
+            or parent.state is None or parent.stage < executor.schedule.step_size
+            or parent.stage % executor.schedule.step_size
+            or child.stage != 0 or child.state is not None or child.prefetched_q1 is not None
+            or child.pending_q1_tree_max_accept
+            or child.origin_stage != executor.schedule.proposal_stage
+            or child.parent_branch != parent.branch or child.index != parent.index + 1
+            or child.token != parent.first_token or child.context != parent.context + (child.token,)
+            or not parent.prefetched_q1_suffix):
+        return False
+    node = parent.prefetched_q1_suffix[0]
+    request = executor.request
+    required = {('core', s) for s in range(executor.schedule.step_size)}
+    if request.has_pre_attention:
+        required.add(('pre', 0))
+    if request.has_post_attention:
+        required.add(('post', executor.schedule.proposal_stage))
+    if (node.token != child.token or not node.q1_topk
+            or {(r, s) for r, s, _ in node.role_kv_slots} != required):
+        return False
+    # materialize validates the parent's exact per-role cursor lengths and
+    # installs only these precomputed slots. It does not replay parent q1.
+    child.prefetched_q1, child.state = node, node.state
+    executor.materialize_prefetched_q1(child)
+    child.q1_repair_computed_causal = True
+    child.prefetched_q1_suffix = parent.prefetched_q1_suffix[1:]
+    parent.prefetched_q1_suffix = ()
+    _inherit_q1_tree_overlay(executor, parent, child, node)
+    executor._q1_anchor_counts['repair_suffix_handoffs'] += 1
+    return True
+
+
+def _birth_ordinary_repairs(executor, rows, parents, next_branch, limit, committed):
+    policy = getattr(executor, '_ordinary_repair', None)
+    if policy is None:
+        return next_branch
+    reserve = min(8, executor.schedule.max_rows // 4)
+    cache = getattr(executor, '_q1_sibling_cache', None)
+    selective = getattr(cache, 'scope', 'all') == 'repair'
+    # Only a REAL computed q1 promotion can open another admission pass.
+    # Its own saved readout may admit a bounded true tail before owner q2.
+    for _ in range(policy.span if selective else 1):
+        promoted = False
+        for candidate in policy.candidates(rows, committed):
+            parent = getattr(candidate, 'parent', candidate)
+            if parent.index + 1 >= limit or len(rows) + reserve + 1 >= executor.schedule.max_rows:
+                continue
+            token = policy.offer(candidate, rows)
+            if token is None:
+                continue
+            child = PipelineLane(0, parent.index + 1, token, branch=next_branch,
+                parent_branch=parent.branch, origin_stage=executor.schedule.proposal_stage,
+                context=parent.context + (token,), q1_repair_dormant=True,
+                q1_repair_depth=parent.q1_repair_depth + 1 if parent.q1_repair_dormant else 0)
+            _inherit_q1_tree_overlay(executor, parent, child)
+            parents[next_branch] = parent.branch
+            rows.append(child)
+            policy.born(child)
+            next_branch += 1
+            if selective:
+                cached_tail = (callable(getattr(executor, '_consume_cached_q1_result', None))
+                               and _attach_ordinary_readout_cache(executor, parent, child))
+                if cached_tail:
+                    computed = child.prefetched_q1
+                    executor._consume_cached_q1_result(child)
+                    executor.q1_tree_reused_rows += 1
+                else:
+                    computed = executor.reuse_q2_sibling(child, parents)
+                if computed is not None:
+                    child.stage = executor.schedule.proposal_stage + 1
+                    child.state, child.first_token, child.q1_topk = (
+                        computed.state, computed.prediction, computed.q1_topk)
+                    child.q1_repair_computed_causal = cached_tail or bool(getattr(cache, 'causal', False))
+                    extend = getattr(executor, 'extend_q1_tree_overlay', None)
+                    if callable(extend):
+                        extend(child, computed)
+                    policy.counts['computed_q1_promotions'] += 1
+                    policy.counts['computed_q1_avoided_rows'] += executor.schedule.step_size
+                    promoted = True
+        if not promoted:
+            break
+    observe_budget = getattr(policy, 'observe_ordinary_budget', None)
+    if callable(observe_budget):
+        observe_budget(rows)
+    return next_branch
+
+
+def _restore_ordinary_readout_children(executor, parent, rows, parents, next_branch, limit,
+                                     *, ready_rows=(), visited=None):
+    """Activate real, already-saved readouts of a formerly dormant leaf."""
+    if parent.index + 1 >= limit:
+        return next_branch
+    policy = getattr(executor, '_ordinary_repair', None)
+    wavefront = getattr(policy, 'wavefront', None)
+    if wavefront is not None:
+        visited = set() if visited is None else visited
+        if parent.branch in visited:
+            return next_branch
+        visited.add(parent.branch)
+    else:
+        # Preserve the measured legacy control exactly.
+        ready_rows = ()
+    for token, origin in ((parent.first_token, executor.schedule.proposal_stage),
+                          (parent.second_token, executor.schedule.second_stage)):
+        if token is None or origin is None:
+            continue
+        from .ordinary_repair import matching_child
+        matches = matching_child(parent, token, (*rows, *ready_rows))
+        if matches:
+            if wavefront is not None:
+                ready = {r.branch for r in ready_rows}
+                child = max(matches, key=lambda r: (r.branch in ready, r.stage, -r.branch))
+                if child.q1_repair_dormant:
+                    child = policy.reuse(parent, token, [child], kind='readout',
+                        cycle=executor.metrics['pipeline_cycles'])
+                    child.origin_stage = origin
+                _attach_ordinary_readout_cache(executor, parent, child)
+                wavefront.follow(parent, child)
+                wavefront.counts['restore_pending_rows' if child.branch in ready
+                                 else 'restore_existing_rows'] += 1
+                next_branch = _restore_ordinary_readout_children(executor, child,
+                    rows, parents, next_branch, limit, ready_rows=ready_rows, visited=visited)
+                continue
+            if policy is not None and any(child.q1_repair_dormant for child in matches):
+                child = policy.reuse(parent, token, matches, kind='readout',
+                    cycle=executor.metrics['pipeline_cycles'])
+                if child is not None:
+                    # This is a real own-context readout of an activated
+                    # ordinary parent, not authority to skip the child's FINAL.
+                    child.origin_stage = origin
+                    _attach_ordinary_readout_cache(executor, parent, child)
+                    next_branch = _restore_ordinary_readout_children(executor,
+                        child, rows, parents, next_branch, limit)
+            continue
+        if len({r.branch for r in (*rows, *ready_rows)}) + 1 >= executor.schedule.max_rows:
+            break
+        child = PipelineLane(0, parent.index + 1, token, branch=next_branch,
+            parent_branch=parent.branch, origin_stage=origin,
+            context=parent.context + (token,))
+        _inherit_q1_tree_overlay(executor, parent, child)
+        _attach_ordinary_readout_cache(executor, parent, child)
+        parents[next_branch] = parent.branch
+        rows.append(child)
+        if wavefront is not None:
+            wavefront.follow(parent, child)
+            wavefront.counts['restore_cold_rows'] += 1
+        next_branch += 1
+    return next_branch
+
+
 def _fill_raven_ordinary_q1_suffix(executor, following, parents, next_branch, limit):
     """Batch-birth cached q1 nodes; ordinary final remains authoritative."""
+    policy = getattr(executor, '_ordinary_repair', None)
+    wavefront = getattr(policy, 'wavefront', None)
+    if wavefront is None or wavefront.mode != 'cached':
+        return _fill_raven_ordinary_q1_suffix_single(executor, following, parents,
+                                                   next_branch, limit)
+    if not getattr(executor, 'ordinary_causal_active', False):
+        return next_branch
+    candidates = [r for r in following if r.stage == 0 and r.prefetched_q1 is not None]
+    if not candidates:
+        return next_branch
+    from .ordinary_causal import ordinary_causal_option
+    budget = cached_birth_budget(ordinary_causal_option('BIRTHS', '6'),
+                                sum(1 + len(r.prefetched_q1_suffix) for r in candidates))
+    if len(candidates) > 1:
+        wavefront.counts['cached_multi_root_batches'] += 1
+    candidates.sort(key=lambda r: (not wavefront.contains(r), r.index, r.branch))
+    for current in candidates:
+        if current.stage != 0 or current.prefetched_q1 is None:
+            continue
+        if budget <= 0:
+            wavefront.counts['cached_budget_deferrals'] += 1
+            continue
+        before = executor.ordinary_causal_births
+        next_branch = _fill_raven_ordinary_q1_suffix_single(executor, following, parents,
+            next_branch, limit, current=current, max_births=budget, reuse_existing=True)
+        budget -= executor.ordinary_causal_births - before
+    return next_branch
+
+
+def _fill_raven_ordinary_q1_suffix_single(executor, following, parents, next_branch, limit,
+                                       *, current=None, max_births=None, reuse_existing=False):
     if not getattr(executor, 'ordinary_causal_active', False):
         return next_branch
     pending = getattr(executor, '_pending_raven_q1_blocks', {})
     reserve = min(8, executor.schedule.max_rows // 4)
     candidates = [item for item in following if item.stage == 0 and item.prefetched_q1 is not None]
-    if len(candidates) != 1:
-        return next_branch
-    current = candidates[0]
+    if current is None:
+        if len(candidates) != 1:
+            return next_branch
+        current = candidates[0]
     # The main root may already have consumed its cache in executor.forward;
     # count that verified prefix too, not only rows promoted in this helper.
     cohort = current.prefetched_q1.coverage_cohort
@@ -281,6 +486,10 @@ def _fill_raven_ordinary_q1_suffix(executor, following, parents, next_branch, li
     from .ordinary_causal import ordinary_causal_option
     budget = cached_birth_budget(ordinary_causal_option('BIRTHS', '6'),
                                  1+len(current.prefetched_q1_suffix))
+    if max_births is not None:
+        budget = min(budget, max_births)
+    policy = getattr(executor, '_ordinary_repair', None)
+    wavefront = getattr(policy, 'wavefront', None)
     ancestor = current.parent_branch
     while ancestor is not None:
         if ancestor in pending:
@@ -301,14 +510,40 @@ def _fill_raven_ordinary_q1_suffix(executor, following, parents, next_branch, li
             record_use(current)
         current.prefetched_q1 = None
         count += 1
+        if reuse_existing:
+            wavefront.counts['cached_repair_rows' if wavefront.contains(current)
+                             else 'cached_other_rows'] += 1
         if current.index + 1 >= limit:
             break
-        if any(item.parent_branch == current.branch for item in following):
+        child = None
+        if reuse_existing:
+            from .ordinary_repair import matching_child
+            matches = matching_child(current, cached.prediction, following)
+            if matches:
+                child = max(matches, key=lambda r: (r.stage, r.prefetched_q1 is not None, -r.branch))
+                if (child.stage != 0 or child.state is not None or child.prefetched_q1 is not None
+                        or child.pending_q1_tree_max_accept):
+                    # Never replace a live row's hidden/KV with a cache from
+                    # another physical/numerical q1 prefix, even for equal IDs.
+                    if child.q1_repair_dormant:
+                        child = policy.reuse(current, cached.prediction, [child],
+                            kind='readout', cycle=executor.metrics['pipeline_cycles'])
+                        child.origin_stage = executor.schedule.proposal_stage
+                    wavefront.follow(current, child)
+                    wavefront.counts['cached_progress_preserved'] += 1
+                    break
+                if child.q1_repair_dormant:
+                    child = policy.reuse(current, cached.prediction, [child],
+                        kind='readout', cycle=executor.metrics['pipeline_cycles'])
+                    child.origin_stage = executor.schedule.proposal_stage
+        elif any(item.parent_branch == current.branch for item in following):
             break
-        child = PipelineLane(0, current.index + 1, cached.prediction,
-            branch=next_branch, parent_branch=current.branch,
-            origin_stage=executor.schedule.proposal_stage,
-            context=current.context + (cached.prediction,))
+        fresh = child is None
+        if fresh:
+            child = PipelineLane(0, current.index + 1, cached.prediction,
+                branch=next_branch, parent_branch=current.branch,
+                origin_stage=executor.schedule.proposal_stage,
+                context=current.context + (cached.prediction,))
         successor = current.prefetched_q1_suffix[0] if current.prefetched_q1_suffix else None
         if successor is not None:
             if successor.token != child.token:
@@ -316,11 +551,17 @@ def _fill_raven_ordinary_q1_suffix(executor, following, parents, next_branch, li
             child.prefetched_q1, child.state = successor, successor.state
             child.prefetched_q1_suffix = current.prefetched_q1_suffix[1:]
             current.prefetched_q1_suffix = ()
+            if reuse_existing:
+                child.origin_stage = executor.schedule.proposal_stage
+                wavefront.counts['cached_grafts'] += int(not fresh)
             executor.materialize_prefetched_q1(child)
         _inherit_q1_tree_overlay(executor, current, child, successor)
-        parents[next_branch] = current.branch
-        next_branch += 1
-        following.append(child)
+        if fresh:
+            parents[next_branch] = current.branch
+            next_branch += 1
+            following.append(child)
+        if reuse_existing:
+            wavefront.follow(current, child)
         current = child
     if count:
         verified_inputs = current.index - cached_root_index
@@ -833,6 +1074,11 @@ def continue_pipelined(
         by_branch = {lane.branch: lane for lane in lanes} if causal_wide else {}
         suspended_branches = set()
         if causal_wide:
+            # A retained parked input is not a producer in this CUDA batch.
+            # Its younger descendants can use completed roles, but equal-
+            # stage descendants must wait rather than read absent role KV.
+            suspended_branches.update(lane.branch for lane in lanes
+                if lane.q1_repair_dormant and lane.q1_repair_parked)
             for branch in getattr(executor, '_pending_raven_q1_blocks', {}):
                 root = by_branch.get(branch)
                 if root is not None and root.q1_block is not None:
@@ -842,6 +1088,10 @@ def continue_pipelined(
         runnable: list[PipelineLane] = []
         held: list[PipelineLane] = []
         for lane in lanes:
+            if lane.q1_repair_dormant and lane.q1_repair_parked:
+                held.append(lane)
+                executor._ordinary_repair.counts['parked_row_cycles'] += 1
+                continue
             if causal_wide:
                 (runnable if causal_stage_ready(lane, by_branch, parents, proposal_stage,
                                                suspended_branches) else held).append(lane)
@@ -1166,6 +1416,7 @@ def continue_pipelined(
         # Multiple final lanes may be ready, but commit only the selected
         # ancestry in completion-index order.
         finals: list[tuple[PipelineLane, PipelineResult]] = []
+        repair_restore_roots = []
         # K-1 if final verification accepts q1, or K*X-1 if it accepts q2:
         # the zero-based last core iteration before the accepted proposal's readout.
         # Pass this to branch retention to decide whether cleanup can be deferred.
@@ -1184,6 +1435,12 @@ def continue_pipelined(
         should_prefetch_q1_tree = getattr(executor, "should_prefetch_q1_tree", None)
         prefetched_this_cycle = False
 
+        boundary = getattr(getattr(executor, '_ordinary_repair', None), 'boundary', None)
+        # All results have completed before q2 processing. Use an immutable
+        # completion receipt, not the partially updated Python lane order:
+        # a later row may already have run K despite still displaying stage8.
+        repair_completed_stages = ({lane.branch: lane.stage + stride for lane in runnable}
+                                   if boundary is not None else None)
         for lane, result in zip(runnable, results):
             if lane is bonus_lane:
                 if lane.q1_block_bonus_tree_cached:
@@ -1251,6 +1508,13 @@ def continue_pipelined(
             lane.stage = end_stage + 1
             lane.state = result.state
             continued = lane
+            repair_policy = getattr(executor, '_ordinary_repair', None)
+            if end_stage == second_stage and repair_policy is not None:
+                if boundary is None:
+                    repair_policy.observe_q2(lane, result.prediction, (*lanes, *children))
+                else:
+                    repair_policy.observe_q2(lane, result.prediction, (*lanes, *children),
+                                             completed_stages=repair_completed_stages)
             if end_stage in proposal_stages and result.proposed:
                 # Save this proposal on the parent lane for final verification.
                 # A q2 proposal does not replace the saved q1 proposal or remove
@@ -1267,7 +1531,7 @@ def continue_pipelined(
                 else:
                     raise RuntimeError("q2 proposal has no branch action")
 
-                if lane.index + 1 < max_new_tokens and (
+                if (not lane.q1_repair_dormant and lane.index + 1 < max_new_tokens) and (
                         not causal_wide or len(lanes) + len(children) < max_rows):
                     # A cached Raven bonus child may already be advancing this
                     # exact q1 proposal. Reuse that lane instead of creating a
@@ -1286,6 +1550,28 @@ def continue_pipelined(
                         ),
                         None,
                     )
+                    repair_policy = getattr(executor, '_ordinary_repair', None)
+                    if precomputed_child is None and end_stage == second_stage and repair_policy is not None:
+                        precomputed_child = repair_policy.reuse(lane, result.prediction,
+                            (*lanes, *children), kind='q2', cycle=executor.metrics['pipeline_cycles'])
+                        if precomputed_child is not None:
+                            # This input was born one readout earlier, but q2
+                            # has now selected its exact token/full prefix.
+                            # Keep its real state and all already-written KV.
+                            precomputed_child.origin_stage = end_stage
+                            if repair_policy.wavefront is not None:
+                                # Wait for this ordinary batch's q1/final
+                                # readouts, not another model invocation.
+                                repair_restore_roots.append(precomputed_child)
+                            elif precomputed_child.first_token is not None:
+                                # q2 may lie several K steps after q1. Its
+                                # warmed leaf can have passed q1 already;
+                                # consume that saved readout, do not lose it.
+                                live_rows = [*lanes, *children]
+                                before = len(live_rows)
+                                next_branch = _restore_ordinary_readout_children(executor,
+                                    precomputed_child, live_rows, parents, next_branch, max_new_tokens)
+                                children.extend(live_rows[before:])
                     child_reused = precomputed_child is not None
                     # The proposal becomes a new input token at stage zero;
                     # its hidden state is initialized by the executor's pre role.
@@ -1443,8 +1729,17 @@ def continue_pipelined(
                             children.append(alternate_lane)
                             parents[next_branch] = lane.branch
                             next_branch += 1
+                    if repair_policy is not None and repair_policy.wavefront is not None:
+                        repair_policy.wavefront.follow(lane, child)
             following.append(continued)
         following.extend(children)
+        if repair_restore_roots:
+            ready_rows = tuple(item[0] for item in finals)
+            visited = set()
+            for repair_root in repair_restore_roots:
+                next_branch = _restore_ordinary_readout_children(executor, repair_root,
+                    following, parents, next_branch, max_new_tokens,
+                    ready_rows=ready_rows, visited=visited)
         if bonus_child_lane is not None and bonus_child_lane.state is None:
             # The block gate can decline the launch after the child ID was
             # reserved. No q1 work ran, so keep the ordinary fallback.
@@ -1495,6 +1790,26 @@ def continue_pipelined(
                     ),
                     None,
                 )
+                repair_policy = getattr(executor, '_ordinary_repair', None)
+                if selected is not None and selected.q1_repair_dormant and repair_policy is not None:
+                    selected = repair_policy.reuse(lane, result.prediction, [selected],
+                        kind='final', cycle=executor.metrics['pipeline_cycles'])
+                    next_branch = _restore_ordinary_readout_children(executor,
+                        selected, following, parents, next_branch, max_new_tokens,
+                        ready_rows=tuple(item[0] for item in pending_finals))
+                if selected is None and repair_policy is not None:
+                    selected = repair_policy.reuse(lane, result.prediction,
+                        (*following, *(item[0] for item in pending_finals)),
+                        kind='final', cycle=executor.metrics['pipeline_cycles'])
+                    if selected is not None:
+                        selected.origin_stage = (result.accepted_stage
+                            if result.accepted_stage is not None else final_stage)
+                        # A dormant leaf kept the actual q1/q2 readouts but
+                        # deliberately did not fork. Activate their normal
+                        # children now; never guess their hidden/KV progress.
+                        next_branch = _restore_ordinary_readout_children(executor,
+                            selected, following, parents, next_branch, max_new_tokens,
+                            ready_rows=tuple(item[0] for item in pending_finals))
 
                 if selected is None:
                     selected = PipelineLane(
@@ -1513,6 +1828,20 @@ def continue_pipelined(
 
                 accepted_stage = result.accepted_stage
                 selected_branch = selected.branch
+                rejection = getattr(repair_policy, 'rejection', None)
+                if rejection is not None:
+                    rejection.selected(lane, selected,
+                        (lane, *following, *(item[0] for item in pending_finals)),
+                        final_ready={item[0].branch for item in pending_finals},
+                        cycle=executor.metrics['pipeline_cycles'])
+                repair_coverage = getattr(executor, '_repair_coverage', None)
+                if repair_coverage is not None:
+                    sibling_cache = getattr(executor, '_q1_sibling_cache', None)
+                    repair_coverage.selected(lane, selected,
+                        final_ready={item[0].branch for item in pending_finals},
+                        cached=selected.branch in sibling_cache.receipts if sibling_cache is not None else False,
+                        cycle=executor.metrics['pipeline_cycles'],
+                        rows=(*following, *(item[0] for item in pending_finals)))
                 record_wait_root = getattr(executor, 'record_ordinary_selected_root', None)
                 if callable(record_wait_root):
                     record_wait_root(selected, any(item[0] is selected for item in pending_finals))
@@ -2089,6 +2418,8 @@ def continue_pipelined(
 
         next_branch = _reuse_raven_q2_siblings(executor, following, parents, next_branch, max_new_tokens)
         next_branch = _fill_raven_ordinary_q1_suffix(executor, following, parents, next_branch, max_new_tokens)
+        next_branch = _birth_ordinary_repairs(executor, following, parents, next_branch,
+            max_new_tokens, len(committed))
         select_tree_root = getattr(executor, 'select_next_q1_tree_root', None)
         if callable(select_tree_root) and len(committed) < max_new_tokens:
             select_tree_root(tuple(following), len(committed), tuple(initial_context) + tuple(committed))

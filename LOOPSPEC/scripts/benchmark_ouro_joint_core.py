@@ -47,7 +47,11 @@ def summarize(status,records,reference,cap):
         'joint_core_model_batches_saved',0)
     report['native_output_ids_exact']=report['parity_exact']
     report['strict_timing_eligible']=report['eligible'] and status['spec']['env'].get(
-        'LOOPSPEC_OURO_JOINT_Q1_CHECK','0')!='1'
+        'LOOPSPEC_OURO_JOINT_Q1_CHECK','0')!='1' and not status['spec']['env'].get(
+        'LOOPSPEC_OURO_CORE_PROBE_DIR') and not status['spec']['env'].get(
+        'LOOPSPEC_OURO_PROJECTION_PROBE_DIR') and not status['spec']['env'].get(
+        'LOOPSPEC_OURO_QKV_CORE_PROBE_DIR') and not status['spec']['env'].get(
+        'LOOPSPEC_OURO_ROPE_CORE_PROBE_DIR')
     report['notes'].append('Numerical mismatches retained, never counted as strict lossless speedups; CHECK is diagnostic only.')
     return report
 

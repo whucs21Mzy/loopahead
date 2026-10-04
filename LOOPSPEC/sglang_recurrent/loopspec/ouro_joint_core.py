@@ -33,6 +33,28 @@ class OuroJointCoreGraphs(RavenJointCoreGraphs):
         self.io = {}
         for width in graph.q1_tree_graph_widths:
             self._capture_io(width)
+        probe_directory = os.environ.get('LOOPSPEC_OURO_CORE_PROBE_DIR')
+        if probe_directory:
+            from .ouro_core_probe import OuroCoreProbe
+            self.fixed_state_probe = OuroCoreProbe(self, probe_directory)
+        projection_directory = os.environ.get('LOOPSPEC_OURO_PROJECTION_PROBE_DIR')
+        if projection_directory:
+            if probe_directory:
+                raise ValueError('run fixed-core and projection diagnostics separately')
+            from .ouro_projection_probe import OuroProjectionProbe
+            self.projection_probe = OuroProjectionProbe(self, projection_directory)
+        qkv_directory = os.environ.get('LOOPSPEC_OURO_QKV_CORE_PROBE_DIR')
+        if qkv_directory:
+            if probe_directory or projection_directory:
+                raise ValueError('run QKV cold-core diagnostic separately')
+            from .ouro_qkv_core_probe import OuroQKVCoreProbe
+            self.projection_probe = OuroQKVCoreProbe(self,qkv_directory)
+        rope_directory = os.environ.get('LOOPSPEC_OURO_ROPE_CORE_PROBE_DIR')
+        if rope_directory:
+            if probe_directory or projection_directory or qkv_directory:
+                raise ValueError('run RoPE core diagnostic separately')
+            from .ouro_rope_core_probe import OuroRopeCoreProbe
+            self.projection_probe = OuroRopeCoreProbe(self,rope_directory)
 
     @staticmethod
     def _flag(name):

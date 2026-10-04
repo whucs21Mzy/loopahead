@@ -65,7 +65,8 @@ def equal_stage_edge(parent, child, proposal_stage):
             and child.parent_branch == parent.branch
             and child.index == parent.index + 1
             and child.origin_stage == proposal_stage
-            and parent.first_token == child.token
+            and (parent.first_token == child.token
+                 or getattr(child, 'q1_repair_computed_causal', False))
             and child.context == parent.context + (child.token,))
 
 

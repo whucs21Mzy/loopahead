@@ -1,3 +1,4 @@
+from collections import Counter
 from types import SimpleNamespace as NS
 
 import pytest
@@ -38,13 +39,14 @@ def test_optional_suffix_is_a_causal_greedy_path_not_all_offpath_descendants():
         sibling_candidates(root, tree, (0, 1, 3), (8,))
 
 
-def test_q2_head_and_computed_q1_suffix_join_same_stage_without_extra_forward():
+@pytest.mark.parametrize('chain', [False, True])
+def test_q2_head_and_computed_q1_suffix_join_same_stage_without_extra_forward(chain):
     lane = child()
     def lookup(row, parents):
         return (PrefetchedQ1Node(row.token, row.branch, row.token+1, row.branch+100)
                 if row.token <= 11 else None)
     ex = NS(schedule=NS(max_rows=64, second_stage=15, proposal_stage=7),
-        _q1_sibling_cache=NS(suffix=True), reuse_q2_sibling=lookup)
+        _q1_sibling_cache=NS(suffix=not chain, chain=chain), reuse_q2_sibling=lookup)
     rows, parents = [lane], {4: 2}
     assert _reuse_raven_q2_siblings(ex, rows, parents, 5, 30) == 8
     assert [row.token for row in rows] == [9, 10, 11, 12]
@@ -150,12 +152,14 @@ def test_full_pipeline_uses_same_final_ids_and_reduces_wait_with_real_q1_cache(s
 
 
 @pytest.mark.parametrize('fault', [None, 'missing', 'length', 'pending', 'existing', 'store_only'])
-def test_runtime_transfer_checks_all_prefixes_before_mutation(monkeypatch, fault):
+@pytest.mark.parametrize('scope', ['all', 'repair'])
+@pytest.mark.parametrize('anchor_mode', ['off', 'repair', 'repair_early'])
+def test_runtime_transfer_checks_all_prefixes_before_mutation(monkeypatch, fault, scope, anchor_mode):
     import torch
     from sglang_recurrent.loopspec.executor import LosslessLoopSpecExecutor
     monkeypatch.setenv('LOOPSPEC_RAVEN_Q1_SIBLING_CHECK', '1')
-    released, acquired = [], []
-    cache = Q1SiblingCache(released.extend, store_only=fault == 'store_only')
+    released, acquired, publications = [], [], []
+    cache = Q1SiblingCache(released.extend, store_only=fault == 'store_only', scope=scope)
     roles = (('pre', 0, 20), ('core', 0, 21), ('core', 1, 22), ('post', 1, 23))
     e = SiblingState(1, 2, (7, 8), 9, 10, (12, 10), torch.ones(4), torch.ones(4)*2, roles, 1)
     cache.add(e)
@@ -181,16 +185,21 @@ def test_runtime_transfer_checks_all_prefixes_before_mutation(monkeypatch, fault
         destinations.append(target)
         return [target]
     bank, inject = torch.zeros((8, 4)), torch.zeros((8, 4))
+    lane = child(origin_stage=1 if scope == 'repair' else 3, q1_repair_dormant=scope == 'repair')
     ex = NS(_q1_sibling_cache=cache, schedule=NS(second_stage=3, proposal_stage=1, step_size=2),
+        _q1_tree_anchor_mode=anchor_mode, _q1_anchor_counts=Counter(),
+        _publish_computed_q1=lambda *a, **kw: publications.append((a, kw)),
+        _ordinary_repair=NS(receipts={lane.branch:(lane.index,lane.token,lane.context)}),
         _branch_parents={2: 1, 1: None}, metrics={'pipeline_cycles': 2},
         _state_slots=NS(acquire=lambda: acquired.append(5) or 5),
         request=NS(prefill_len=3, branch_manager=NS(_branch_nodes=nodes, get_or_create_cursors=cursors),
             runner=NS(req_to_token_pool=NS(req_to_token=mapping),
                 decode_cuda_graph_runner=NS(recurrent_hidden_bank=bank, recurrent_injected_bank=inject))))
-    result = LosslessLoopSpecExecutor.reuse_q2_sibling(ex, child(origin_stage=3), {2: None, 4: 2})
+    result = LosslessLoopSpecExecutor.reuse_q2_sibling(ex, lane, {2: None, 4: 2})
     if fault:
         assert result is None and not acquired and not destinations and len(cache.entries) == 1
         assert bank.count_nonzero() == 0
+        assert not publications  # Missing/lazy KV cannot publish an anchor row.
     else:
         assert result.prediction == 10 and result.state == 5 and acquired == [5]
         assert torch.equal(bank[5], e.hidden) and torch.equal(inject[5], e.injected)
@@ -199,3 +208,10 @@ def test_runtime_transfer_checks_all_prefixes_before_mutation(monkeypatch, fault
         assert not cache.entries and cache.counts['checked_roles'] == 4
         cache.close()
         assert not released  # ownership has moved to child cursors, never freed twice
+        if scope == 'repair' and anchor_mode in ('repair', 'repair_early'):
+            assert publications == [((lane.context, lane.index, lane.token, e.topk),
+                dict(source='cached', produced_cycle=2, prediction=e.prediction))]
+            assert ex._q1_anchor_counts['repair_promoted_rows'] == 1
+            assert lane.context + (e.prediction,) != publications[0][0][0]
+        else:
+            assert not publications

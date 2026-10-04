@@ -60,7 +60,9 @@ def test_ouro_joint_core_executes_without_injected_state(mode,expected_calls):
          patch(mod+'allocate_decode_slots'),patch(mod+'update_causal_request_mapping'), \
          patch(mod+'_fill_tree_indices',Kernel()), \
          patch(mod+'forward_context',return_value=nullcontext()):
-        RavenJointCoreGraphs._run(NS(graph=graph),shape,mode)
+        joint=RavenJointCoreGraphs.__new__(RavenJointCoreGraphs)
+        joint.graph=graph
+        joint._run(shape,mode)
     assert len(calls)==expected_calls and sum(calls)==n+t
     torch.testing.assert_close(bank[:n],original[:n]*2)
     torch.testing.assert_close(bank[n:],original[n:])

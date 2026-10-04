@@ -85,3 +85,31 @@ def test_cached_consumption_is_wired_into_runtime():
     import inspect
     source = inspect.getsource(LosslessLoopSpecExecutor._forward_runtime)
     assert 'results.append(self._consume_cached_q1_result(lane))' in source
+
+
+def test_root_coverage_keeps_actual_cached_context_without_another_readout():
+    ex, lane, cached, uses = setup()
+    ex._q1_tree_reserve_policy = 'root_cover'
+    ex._consume_cached_q1_result(lane)
+    entry = lane.q1_tree_logit_overlay[-1]
+    assert entry.context == lane.context and uses == [cached]
+    evidence = ex.tree_memory.lookup_topk_evidence(lane.context, (entry,), current_cycle=5)
+    assert evidence.scope == 'full_context' and evidence.matched_tokens == len(lane.context)
+    # Same n-gram suffix does not mean the same complete model input.
+    alias = (99,) + lane.context[1:]
+    approximate = ex.tree_memory.lookup_topk_evidence(alias, (entry,), current_cycle=5)
+    assert approximate.scope == 'context_key'
+    assert approximate.row == evidence.row
+    assert ex.tree_memory.promoted_topk_rows == 0
+
+
+def test_root_coverage_republishes_equal_bounded_row_for_a_different_context():
+    ex, lane, cached, _ = setup()
+    ex._q1_tree_reserve_policy = 'root_cover'
+    ex.extend_q1_tree_overlay(lane, cached)
+    original = lane.q1_tree_logit_overlay[-1]
+    lane.context = (99,) + lane.context[1:]
+    ex.extend_q1_tree_overlay(lane, cached)
+    assert len(lane.q1_tree_logit_overlay) == 2
+    assert lane.q1_tree_logit_overlay[-1].context == lane.context
+    assert original.context != lane.context

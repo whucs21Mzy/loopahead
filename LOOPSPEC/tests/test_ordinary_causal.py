@@ -65,6 +65,45 @@ def test_suspended_same_stage_producer_holds_all_descendants_but_not_older_ready
     assert causal_stage_ready(grandchild, by_branch, parents, 0, {2})
 
 
+def test_checked_computed_correction_can_form_a_same_stage_causal_fork():
+    owner=PipelineLane(8,1,7,state=1,branch=1,context=(90,7),first_token=8)
+    greedy=PipelineLane(8,2,8,state=2,branch=2,parent_branch=1,origin_stage=7,
+        context=(90,7,8))
+    repair=PipelineLane(8,2,9,state=3,branch=3,parent_branch=1,origin_stage=7,
+        context=(90,7,9),first_token=10,q1_repair_dormant=True)
+    tail=PipelineLane(8,3,10,state=4,branch=4,parent_branch=3,origin_stage=7,
+        context=(90,7,9,10))
+    rows={r.branch:r for r in (owner,greedy,repair,tail)}
+    parents={1:None,2:1,3:1,4:3}
+    assert not equal_stage_edge(owner,repair,7)
+    assert not causal_stage_ready(tail,rows,parents,7)
+    repair.q1_repair_computed_causal=True
+    assert equal_stage_edge(owner,repair,7)
+    assert causal_stage_ready(repair,rows,parents,7)
+    assert causal_stage_ready(tail,rows,parents,7)
+    assert not causal_stage_ready(tail,rows,parents,7,{1})
+    assert not causal_stage_ready(tail,rows,parents,7,{3})
+    owner.stage=0
+    assert not causal_stage_ready(repair,rows,parents,7)
+    owner.stage=8
+    repair.context=(0,9)
+    assert not equal_stage_edge(owner,repair,7)
+    repair.context=(90,7,9)
+    repair.state=None
+    assert not equal_stage_edge(owner,repair,7)
+
+
+def test_causal_role_mapping_separates_computed_correction_and_greedy_siblings():
+    manager=Manager()
+    # Reverse-topological input, ordinary slots and virtual prefix sources.
+    cursors,views=causal_cursor_views(manager,'core',[8]*4,[4,3,2,1],
+        [3,1,1,0],[302,301,301,300])
+    assert [v.pending_parent_req_pool_idx for v in views]==[-2,-4,-4,0]
+    assert [v.seq_len for v in views]==[302,301,301,300]
+    assert len({v.req_pool_idx for v in views})==4
+    assert all(not c.owned_kv_slots for c in cursors)
+
+
 def test_same_batch_prefix_is_not_reported_as_missing_physical_kv():
     from sglang_recurrent.loopspec.raven_refill import refill_dependency_snapshot
     parent = PipelineLane(18, 32, 7, state=1, branch=31, context=(7,), first_token=8)

@@ -1,9 +1,8 @@
 {
-  "captured_at": "2026-10-03T11:22:49.202342+08:00",
-  "local_snapshot": "/data/mazy/ECHO_loopspec/snapshots/echo_loopspec_20261003_1120",
-  "source_code_manifest_sha256": "cecb28ea373483c74c272f9de1b963bb7905b881a18111034703b97ba8de61f7",
-  "source_file_count": 419,
-  "source_bytes": 5614575,
+  "captured_at": "2026-10-04T21:45:57.541539+08:00",
+  "source_code_manifest_sha256": "44c35b5e2bc2c1ad496871b4d10d896cb0a82fb9d1746a9b7120feb6f1d5bfaa",
+  "source_file_count": 527,
+  "source_bytes": 5670674,
   "includes_uncommitted_and_untracked_code": true,
   "source_base_commits": {
     "ECHO": "d28421712f3f4fc7781338cd67ac6f50e37c349b",
@@ -17,5 +16,10 @@
     "generated experiment results",
     "snapshot archives"
   ],
-  "existing_repository_datasets": "Preserved unchanged; not included in the local code-only snapshot."
+  "existing_repository_datasets": "Preserved unchanged; not included in the local code-only snapshot.",
+  "previous_local_snapshot": "/data/mazy/ECHO_loopspec/snapshots/echo_loopspec_20261003_1120",
+  "manifest_scheme": "sha256(sorted(path + NUL + file_bytes + NUL))",
+  "sync_parent_commit": "09d8df2ea67eae02b98987202781e679864554e2",
+  "sync_scope": "Source code, tests, scripts, configs, documentation; existing datasets preserved",
+  "latest_experimental_status": "repair_early is opt-in and disabled by default; CPU-tested, GPU validation pending"
 }

@@ -117,6 +117,19 @@ class OuroDecoderLayer(Gemma2DecoderLayer):
                 "LOOPSPEC_STABLE_PROJECTION and LOOPSPEC_FIXED_PROJECTION_WIDTH "
                 "are mutually exclusive numerical experiments"
             )
+        projection_policy = os.environ.get('LOOPSPEC_OURO_PROJECTION_KERNEL', 'off')
+        if projection_policy != 'off' and (fixed_width or stable_projection):
+            raise ValueError('Ouro projection kernels cannot combine with fixed/stable projections')
+        from .ouro_projection import install_ouro_projection
+        from .ouro_pointwise import install_ouro_silu
+        from .ouro_rope import install_ouro_rope
+        from .ouro_rope_kv import install_ouro_rope_kv
+        for kind, module in (('qkv', self.self_attn.qkv_proj), ('o', self.self_attn.o_proj),
+                             ('down', self.mlp.down_proj)):
+            install_ouro_projection(module, kind)
+        install_ouro_silu(self.mlp.act_fn)
+        install_ouro_rope(self.self_attn.rotary_emb)
+        install_ouro_rope_kv(self.self_attn)
         if fixed_width:
             if fixed_width < 1:
                 raise ValueError("LOOPSPEC_FIXED_PROJECTION_WIDTH must be positive")
