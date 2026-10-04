@@ -14,6 +14,11 @@ https://github.com/user-attachments/assets/596fa1bf-07aa-479a-8362-51b1c3d79958
 
 ## Getting Started
 
+For this ECHO–LoopSpec fork, use the private repository and follow
+[cross-server reproduction](docs/cross_server_reproduction.md). It covers
+the pinned environment, separate model downloads, GPU selection, long-output
+screening and full output-ID/ownership audits; do not copy an existing `.venv`.
+
 Requires **Linux x86-64, Python 3.11, `uv`, and an NVIDIA GPU** with a compatible CUDA environment. Dependencies are pinned in [pyproject.toml](pyproject.toml) and `uv.lock`.
 
 ```bash

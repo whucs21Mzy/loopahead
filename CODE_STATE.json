@@ -1,8 +1,8 @@
 {
-  "captured_at": "2026-10-04T21:45:57.541539+08:00",
-  "source_code_manifest_sha256": "44c35b5e2bc2c1ad496871b4d10d896cb0a82fb9d1746a9b7120feb6f1d5bfaa",
-  "source_file_count": 527,
-  "source_bytes": 5670674,
+  "captured_at": "2026-10-04T23:43:24.532417+08:00",
+  "source_code_manifest_sha256": "e80035bed05092651c8970f059f8034ce6863789a9434eaa51f0a0c583a99842",
+  "source_file_count": 533,
+  "source_bytes": 5703436,
   "includes_uncommitted_and_untracked_code": true,
   "source_base_commits": {
     "ECHO": "d28421712f3f4fc7781338cd67ac6f50e37c349b",
@@ -19,7 +19,18 @@
   "existing_repository_datasets": "Preserved unchanged; not included in the local code-only snapshot.",
   "previous_local_snapshot": "/data/mazy/ECHO_loopspec/snapshots/echo_loopspec_20261003_1120",
   "manifest_scheme": "sha256(sorted(path + NUL + file_bytes + NUL))",
-  "sync_parent_commit": "09d8df2ea67eae02b98987202781e679864554e2",
+  "sync_parent_commit": "ec37d32a2890872c43fc8122a2167fd4c1dadd56",
   "sync_scope": "Source code, tests, scripts, configs, documentation; existing datasets preserved",
-  "latest_experimental_status": "repair_early is opt-in and disabled by default; CPU-tested, GPU validation pending"
+  "latest_experimental_status": "repair_early remains opt-in and disabled by default; GPU3 normal-EOS and 1024-token forced-length validation completed with exact same-card LoopSpec output IDs and closed ownership ledgers; new anchor gains are not stable or significant",
+  "cross_server_reproduction_guide": "LOOPSPEC/docs/cross_server_reproduction.md",
+  "latest_long_output_screen": {
+    "gpu": 3,
+    "model": "huginn-0125",
+    "length": 1024,
+    "rounds": 1,
+    "ignore_eos": true,
+    "normal_eos_benchmark_eligible": false,
+    "baseline": "kernel-matched LoopSpec, not unmodified SGLang",
+    "model_and_raw_results_included": false
+  }
 }
