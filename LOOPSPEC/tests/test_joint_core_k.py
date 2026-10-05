@@ -8,6 +8,23 @@ from sglang_recurrent.loopspec.metadata import payload_size, payload_views
 from sglang_recurrent.loopspec.ordinary_core_k import fill_core_metadata
 
 
+@pytest.mark.parametrize('override,expected', [(None, [1, 8, 16]), ('8', [1, 8])])
+def test_joint_k_capture_inherits_joint_normal_width_not_silent_eight_row_cap(monkeypatch, override, expected):
+    from sglang_recurrent.loopspec import joint_core_k as module
+    monkeypatch.setenv('LOOPSPEC_RAVEN_JOINT_Q1_MAX_NORMAL', '16')
+    monkeypatch.delenv('LOOPSPEC_RAVEN_JOINT_Q1_K_MAX_NORMAL', raising=False)
+    if override is not None:
+        monkeypatch.setenv('LOOPSPEC_RAVEN_JOINT_Q1_K_MAX_NORMAL', override)
+    monkeypatch.setattr(module, 'FullCudaGraphBackend', lambda graph: None)
+    captured = []
+    monkeypatch.setattr(module.RavenJointCoreKGraphs, '_capture',
+                        lambda self, base: captured.append(base.normal))
+    joint = NS(graph=NS(model_runner=NS(server_args=NS(recurrent_step_size=8))),
+               shapes={(n, 4): NS(normal=n) for n in (1, 8, 16, 32)})
+    module.RavenJointCoreKGraphs(joint)
+    assert captured == expected
+
+
 @pytest.mark.parametrize('normal,tree', [(1,1), (3,4), (5,8), (8,16)])
 def test_joint_cycle_layout_keeps_metadata_and_kv_separate(normal, tree):
     meta, footer, stride = joint_k_layout(normal, tree)

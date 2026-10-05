@@ -43,6 +43,7 @@ class JointPostShape:
     batch: object
     attn: object
     key: object
+    q1_final_prefix_limits: object = None
 
 
 def validate_joint_post(request, pending, cursors, views, slots):
@@ -96,6 +97,9 @@ class RavenJointPostGraphs:
             raise ValueError('joint post must be 0 or 1')
         self.enabled = flag == '1'
         self.check = os.environ.get('LOOPSPEC_RAVEN_JOINT_Q1_POST_CHECK', '0') == '1'
+        self.prefix_check = os.environ.get('LOOPSPEC_RAVEN_Q1_FINAL_PREFIX_CHECK', '0') == '1'
+        if self.prefix_check and not graph.q1_final_prefix.captured:
+            raise ValueError('q1 prefix fixed-state check requires captured controls')
         maximum = int(os.environ.get('LOOPSPEC_RAVEN_JOINT_Q1_POST_MAX_NORMAL', '8'))
         if not 1 <= maximum <= 48:
             raise ValueError('joint post normal width must be in 1..48')
@@ -130,15 +134,16 @@ class RavenJointPostGraphs:
             capture_hidden_mode=CaptureHiddenMode.NULL)
         batch.recurrent_role = 'post'
         batch.loopspec_all_logits = True
-        attn = private_triton_backend(graph.attn_backend)
-        if attn.cuda_graph_num_kv_splits.numel() < width:
-            attn.init_cuda_graph_state(width, width)
+        attn = private_triton_backend(graph.attn_backend, max_rows=width)
         key = ShapeKey(size=width, variant_label=f'joint_q1_post_{normal}_{tree}')
         shape = JointPostShape(normal, tree, payload, cache, hidden,
             torch.zeros_like(hidden[:tree]),
             torch.zeros((tree, tree), dtype=torch.int32, device=device),
             torch.arange(tree + 1, dtype=torch.int32, device=device),
             torch.zeros(1, dtype=torch.int32, device=device), batch, attn, key)
+        arena = getattr(graph, 'q1_final_prefix', None)
+        if arena is not None and arena.captured:
+            shape.q1_final_prefix_limits = arena.control(('joint_post', normal, tree), width)
         with graph_capture() as context:
             with self.backend.capture_session(context.stream):
                 attn.init_forward_metadata_out_graph(batch, in_capture=True)
@@ -165,6 +170,8 @@ class RavenJointPostGraphs:
         _fill_tree_indices[(t,)](attn.req_to_token, batch.req_pool_indices[n:], shape.prefix,
             shape.cache[n:], shape.ancestors, shape.sums, attn.kv_indptr, attn.cuda_graph_kv_indices,
             n, t, attn.req_to_token.stride(0), triton.next_power_of_2(t))
+        if getattr(shape, 'q1_final_prefix_limits', None) is not None:
+            graph.q1_final_prefix.apply(attn, shape.q1_final_prefix_limits)
         with forward_context(ForwardContext(attn_backend=attn)):
             state = RecurrentState(shape.hidden, batch.positions)
             return graph.model_runner.model.post_executor(state, batch.input_ids, batch).next_token_logits
@@ -195,8 +202,19 @@ class RavenJointPostGraphs:
         shape.sums.copy_(pending.joint_sums)
         shape.prefix.fill_(prefix)
         shape.cache[n:].copy_(pending.joint_metadata[-1][2])
+        arena = getattr(graph, 'q1_final_prefix', None)
+        if arena is not None and arena.captured:
+            normal_limits = request._q1_final_post_limits
+            tree_limit = getattr(pending, 'q1_final_prefix_limit', 0)
+            limits = [*normal_limits, *([tree_limit] * pending.tree.node_count),
+                      *([0] * (t - pending.tree.node_count))]
+            arena.stage(request, ('joint_post', n, t), limits)
         checked_shapes = getattr(request, '_joint_post_checked_shapes', set())
-        if self.check and (n, t) not in checked_shapes:
+        prefix_records = getattr(request, '_q1_final_prefix_checks', [])
+        if (getattr(self, 'prefix_check', False) and len(prefix_records) < 3
+                and any(limits)):
+            logits = self._compare_prefix(request, pending, shape, views, state_slots, reserved, tree_reserved)
+        elif self.check and (n, t) not in checked_shapes:
             logits = self._compare(request, pending, shape, views, state_slots, reserved, tree_reserved)
             checked_shapes.add((n, t))
             request._joint_post_checked_shapes = checked_shapes
@@ -207,6 +225,70 @@ class RavenJointPostGraphs:
             cursor.seq_len += 1
             cursor.pending_parent_req_pool_idx = None
         return LogitsProcessorOutput(next_token_logits=logits[:n]), logits[n:]
+
+    def _compare_prefix(self, request, pending, shape, views, state_slots, reserved, tree_reserved):
+        """Diagnostic only: toggle bounds on identical inputs, mapping and slots.
+
+        Both replays use the *same graph*, so shape/kernel/precision cannot be
+        the explanation. Restore allocator/mapping before the treated replay.
+        The tested q1 computation can change; q2/final outputs and KV must not.
+        """
+        graph, n, device = self.graph, shape.normal, shape.hidden.device
+        row_ids = torch.tensor([v.req_pool_idx for v in views], device=device)
+        state_ids = torch.tensor(state_slots, device=device)
+        mapping = graph.model_runner.req_to_token_pool.req_to_token
+        before_mapping = mapping.index_select(0, row_ids).clone()
+        before_ring = graph.decode_slots.allocation_cursor.clone()
+        before_hidden = graph.recurrent_hidden_bank.index_select(0, state_ids).clone()
+        before_injected = graph.recurrent_injected_bank.index_select(0, state_ids).clone()
+        before_tree = pending.hidden.clone()
+        before_final = graph.q1_final_prefix.final_slots.clone()
+        limits = shape.q1_final_prefix_limits.clone()
+        shape.q1_final_prefix_limits.zero_()
+        reference = self.backend.replay(shape.key, shape.batch).clone()
+        reference_mapping = mapping.index_select(0, row_ids).clone()
+        reference_slots = shape.cache.clone()
+        other_rows = [row for row, stage in enumerate(request._q1_final_post_stages)
+                      if stage != request.endpoint_stages[0]]
+        other_ids = torch.tensor(other_rows, dtype=torch.long, device=device)
+        physical = torch.tensor([reserved[row] for row in other_rows], dtype=torch.long, device=device)
+        pool = graph.model_runner.token_to_kv_pool
+        layers = graph.model_runner.model.attention_layers['post']
+        other_kv = [(pool.get_key_buffer(layer.layer_id).index_select(0, physical).clone(),
+                     pool.get_value_buffer(layer.layer_id).index_select(0, physical).clone())
+                    for layer in layers]
+        mapping.index_copy_(0, row_ids, before_mapping)
+        graph.decode_slots.allocation_cursor.copy_(before_ring)
+        shape.q1_final_prefix_limits.copy_(limits)
+        logits = self.backend.replay(shape.key, shape.batch)
+        # Synchronous evidence is deliberately separated from timing arms.
+        unchanged = dict(
+            mapping=torch.equal(mapping.index_select(0, row_ids), reference_mapping),
+            write_slots=torch.equal(shape.cache, reference_slots),
+            final_slot_map=torch.equal(graph.q1_final_prefix.final_slots, before_final),
+            core_hidden=torch.equal(graph.recurrent_hidden_bank.index_select(0, state_ids), before_hidden),
+            core_injected=torch.equal(graph.recurrent_injected_bank.index_select(0, state_ids), before_injected),
+            tree_hidden=torch.equal(pending.hidden, before_tree),
+            other_logits=torch.equal(logits.index_select(0, other_ids), reference.index_select(0, other_ids)),
+            other_kv=all(torch.equal(pool.get_key_buffer(layer.layer_id).index_select(0, physical), kv[0])
+                and torch.equal(pool.get_value_buffer(layer.layer_id).index_select(0, physical), kv[1])
+                for layer, kv in zip(layers, other_kv, strict=True)),
+        )
+        q1_rows = [row for row, stage in enumerate(request._q1_final_post_stages)
+                   if stage == request.endpoint_stages[0]] + list(range(n, n + pending.tree.node_count))
+        q1_ids = torch.tensor(q1_rows, dtype=torch.long, device=device)
+        actual, expected = logits.index_select(0, q1_ids), reference.index_select(0, q1_ids)
+        error = float((actual.float() - expected.float()).abs().max())
+        record = dict(normal=n, tree=shape.tree, checked_other_rows=len(other_rows),
+            q1_rows=len(q1_rows), q1_logit_max_abs=error,
+            q1_top1_changed=int((actual.argmax(-1) != expected.argmax(-1)).sum()),
+            unchanged=unchanged, finite=math.isfinite(error))
+        records = getattr(request, '_q1_final_prefix_checks', [])
+        records.append(record)
+        request._q1_final_prefix_checks = records
+        if not all(unchanged.values()) or not record['finite']:
+            raise RuntimeError(f'q1 FINAL-prefix fixed-state isolation failed: {record}')
+        return logits
 
     def _compare(self, request, pending, shape, views, state_slots, reserved, tree_reserved):
         """Compare against original ordinary/tree POST graphs on identical KV.

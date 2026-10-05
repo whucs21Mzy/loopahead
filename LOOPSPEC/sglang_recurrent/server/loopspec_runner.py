@@ -195,6 +195,8 @@ def make_loopspec_runner(
     from ..loopspec.ordinary_causal import configure_ouro_causal_defaults
     configure_ouro_causal_defaults(config, server_args)
     stages = recurrence_count(config)
+    from ..loopspec.q1_final_prefix import configure_raven_final_prefix_defaults
+    configure_raven_final_prefix_defaults(config, server_args, stages)
     schedule, role_sizes, graph_sizes, max_requests = _graph_configuration(
         stages,
         server_args.recurrent_step_size,

@@ -70,12 +70,18 @@ class RavenJointCoreKGraphs:
         self.check = os.environ.get('LOOPSPEC_RAVEN_JOINT_Q1_K_CHECK', '0') == '1'
         self.backend = FullCudaGraphBackend(self.graph)
         self.shapes = {}
-        maximum = int(os.environ.get('LOOPSPEC_RAVEN_JOINT_Q1_K_MAX_NORMAL', '8'))
+        maximum = int(os.environ.get('LOOPSPEC_RAVEN_JOINT_Q1_K_MAX_NORMAL',
+            os.environ.get('LOOPSPEC_RAVEN_JOINT_Q1_MAX_NORMAL', '16')))
         if maximum < 1:
             raise ValueError('joint K normal width must be positive')
         for (normal, tree), base in joint.shapes.items():
             if normal <= maximum:
                 self._capture(base)
+        self.cost_probe = None
+        directory = os.environ.get('LOOPSPEC_RAVEN_JOINT_COST_DIR')
+        if directory:
+            from .joint_core_cost_probe import RavenJointCostProbe
+            self.cost_probe = RavenJointCostProbe(self, directory)
 
     def supports(self, normal, tree, steps):
         return (self.enabled and self.joint.mode == 'joined' and steps == self.stride
@@ -92,6 +98,9 @@ class RavenJointCoreKGraphs:
         for name in ('hidden', 'injected', 'tree_hidden', 'tree_injected', 'ancestors', 'sums'):
             setattr(arena, name, getattr(base, name).clone())
         arena.attn = private_triton_backend(base.attn)
+        if getattr(base, 'group_attn', None) is not None:
+            from .causal_group_attention import configure_joint_group_attention
+            arena.group_attn = configure_joint_group_attention(self.joint.graph, width)
         steps = []
         for step in range(self.stride):
             shape = copy(arena)
@@ -120,10 +129,11 @@ class RavenJointCoreKGraphs:
                 self.backend.capture_one(key, lambda: self._run(cycle))
         self.shapes[(n, t)] = cycle
 
-    def _run(self, cycle):
+    def _run(self, cycle, *, mode='joined', model_forward=None):
         for offset, step in enumerate(cycle.steps):
-            result = self.joint._run(step, 'joined', gather=offset == 0,
-                                     scatter=offset == self.stride - 1)
+            result = self.joint._run(step, mode, gather=offset == 0,
+                                     scatter=offset == self.stride - 1,
+                                     model_forward=model_forward)
         return result
 
     def execute(self, request, pending, start_stages, tokens, branches, parents, slots):
@@ -154,6 +164,9 @@ class RavenJointCoreKGraphs:
             _, _, cursor, prefix, tree_slots = record
             tree_views = [SimpleNamespace(req_pool_idx=cursor.req_pool_idx, seq_len=prefix + depth,
                                           pending_parent_req_pool_idx=None) for depth in depths]
+            if getattr(cycle.steps[0], 'group_attn', None) is not None:
+                from .causal_group_attention import joint_tree_views
+                tree_views = joint_tree_views(pending.tree, n, t, cursor.req_pool_idx, prefix)
             chunk = upload.host[offset * stride:(offset + 1) * stride]
             fill_core_metadata(chunk[:meta], [*views, *tree_views], [*tokens, *pending.joint_ids],
                                [*slots, *([-1] * t)])
@@ -173,6 +186,8 @@ class RavenJointCoreKGraphs:
         first.tree_injected.copy_(pending.reference_injected)
         first.ancestors.copy_(pending.joint_ancestors)
         first.sums.copy_(pending.joint_sums)
+        if self.cost_probe is not None:
+            self.cost_probe.run(request, pending, cycle, slots, reserved, records, start_stages)
         if self.check and not getattr(request, '_joint_core_k_checked', False):
             self._compare(request, cycle, slots, reserved, records)
             request._joint_core_k_checked = True
@@ -181,6 +196,7 @@ class RavenJointCoreKGraphs:
         pending.hidden.copy_(first.tree_hidden)
         commit_core_cursors(cursors_by_step, reserved)
         pending.joint_core_steps += self.stride
+        self.joint.record_tile_work(request, n, t, self.stride)
         return cycle.steps[-1].batch
 
     def _compare(self, request, cycle, slots, reserved, records):

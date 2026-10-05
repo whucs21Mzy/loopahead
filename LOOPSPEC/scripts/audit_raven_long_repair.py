@@ -9,7 +9,7 @@ import tarfile
 REPO = Path(__file__).resolve().parents[1]
 
 
-def check_ownership(m, *, fusion, anchored):
+def check_ownership(m, *, fusion, anchored, step_size=8, repair_enabled=True):
     assert m['pipeline_cycles'] == (m['decode_tokens']
         - m['q1_tree_continuous_grouped_extra_tokens']
         + m['q1_tree_continuous_no_commit_cycles'])
@@ -24,12 +24,15 @@ def check_ownership(m, *, fusion, anchored):
         ('expired', 'closed', 'evicted', 'replaced'))
     assert cache('retained_slots') == cache('transferred_slots') + cache('released_slots')
     assert cache('reused') == cache('final_used') + cache('pruned_or_unconsumed')
-    assert cache('avoided_q1_core_rows') == 8 * cache('reused')
-    assert m['ordinary_repair_births'] == (m['ordinary_repair_final_used']
-        + m['ordinary_repair_pruned_or_unconsumed'])
-    assert m['ordinary_repair_early_active_peak'] <= 4
-    assert m['ordinary_repair_early_resident_peak'] <= 8
-    assert m['ordinary_repair_unsettled'] == 0
+    assert cache('avoided_q1_core_rows') == step_size * cache('reused')
+    repair = (lambda key: m['ordinary_repair_' + key]) if repair_enabled else (
+        lambda key: m.get('ordinary_repair_' + key, 0))
+    assert repair('births') == repair('final_used') + repair('pruned_or_unconsumed')
+    assert repair('early_active_peak') <= 4
+    assert repair('early_resident_peak') <= 8
+    assert repair('unsettled') == 0
+    if not repair_enabled:
+        assert not repair('births') and not repair('dormant_core_rows')
     if anchored:
         p = 'q1_tree_anchor_repair_survival_'
         assert m[p + 'unsettled'] == 0

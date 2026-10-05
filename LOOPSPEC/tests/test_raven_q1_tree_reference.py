@@ -427,6 +427,73 @@ class RavenQ1TreeReferenceTest(unittest.TestCase):
             self.assertEqual(cursor.seq_len, prefix + 1)
             self.assertEqual(mapping[row, prefix:prefix + 2].tolist(), list(slots[:2]))
 
+    def test_parallel_finish_caches_all_real_nodes_before_offpath_slot_release(self):
+        from sglang_recurrent.loopspec.branching.decode_slots import DecodeSlotPool
+        from sglang_recurrent.loopspec.q1_state_reuse import Q1StateReuse
+        tree = EchoQ1Tree.from_chain((17, 23, 29))
+        roles = (("pre", 0), ("core", 0), ("core", 1), ("post", 1))
+        prefix, root_branch = 10, 40
+        mapping = torch.full((len(roles), 32), -1, dtype=torch.int64)
+        records, cursors = [], {}
+        for row, (role, stage) in enumerate(roles):
+            cursor = TimelineCursor(row, prefix)
+            cursors[(role, stage, root_branch)] = cursor
+            slots = tuple(100 * (row + 1) + index for index in range(4))
+            records.append((role, stage, cursor, prefix, slots))
+        pool = DecodeSlotPool.__new__(DecodeSlotPool)
+        pool.live = {slot for *_, slots in records for slot in slots}
+        pool.shared_refs, pool.recycled = {}, []
+        cache = Q1StateReuse(pool.retain, pool.release, mode='reuse', capacity=8)
+        request = RecurrentRequest.__new__(RecurrentRequest)
+        request.runner = SimpleNamespace(
+            decode_cuda_graph_runner=SimpleNamespace(release_decode_slots=pool.release),
+            req_to_token_pool=SimpleNamespace(req_to_token=mapping))
+        request.branch_manager = _BranchManager(cursors)
+        request.q1_state_reuse = cache
+        hidden = torch.arange(12, dtype=torch.float32).view(4, 3)
+        injected = torch.ones((4, 3))
+        pending = PendingQ1TreeVerification(
+            tree=tree, max_accept=3, graph_width=4, requested_budget=4,
+            cursor=records[1][2], prefix=prefix, reserved=records[1][4],
+            hidden=hidden, q1_logits=torch.empty((0, 0)),
+            tree_tokens=torch.tensor(tree.tokens, dtype=torch.int32),
+            paths_gpu=torch.empty((0, 0), dtype=torch.int32),
+            lengths_gpu=torch.empty((0,), dtype=torch.int32), breadth=2,
+            compact_host=torch.tensor([2, 0, 1, -1, 29], dtype=torch.int32),
+            topk_host=torch.tensor([[23, 5], [29, 6], [31, 7]], dtype=torch.int32),
+            future_topk_host=torch.tensor([[23, 5], [29, 6], [31, 7]], dtype=torch.int32),
+            ready=_DoneEvent(), started=_DoneEvent(), model_done=_DoneEvent(),
+            done=_DoneEvent(), selection_queued=True, keepalive=(),
+            reference_injected=injected, raven_parallel_roles=tuple(records),
+            future_root_lane=PipelineLane(stage=0, index=1, token=17,
+                branch=root_branch, parent_branch=39, context=(9, 17)),
+            future_root_context=(5, 17), q1_final_prefix_limit=8)
+        pending.sibling_cycle = 1
+        pending.sibling_predictions = torch.tensor([23, 29, 31], dtype=torch.int32)
+        result = request.finish_q1_tree(pending)
+        self.assertEqual(result.path.tokens, (17, 23))
+        self.assertEqual(cache.counts['early_tree_nodes'], 3)
+        self.assertEqual(set(cache.entries), {(5, 17), (5, 17, 23), (5, 17, 23, 29)})
+        self.assertEqual(pool.recycled, [slots[3] for *_, slots in records])
+        # Actual future rows survive, while graph padding is never retained.
+        for row, (_, _, cursor, _, slots) in enumerate(records):
+            self.assertEqual(cursor.owned_kv_slots, list(slots[:2]))
+            self.assertEqual(mapping[row, prefix:prefix + 2].tolist(), list(slots[:2]))
+            self.assertTrue(set(slots[:3]) <= pool.live)
+        hidden.fill_(99)
+        injected.fill_(99)
+        future = cache.find(PipelineLane(stage=0, index=3, token=29,
+            branch=42, parent_branch=41, context=(5, 17, 23, 29)),
+            position=12, cycle=2, read_bound=8)
+        torch.testing.assert_close(future.hidden, torch.tensor([6., 7., 8.]))
+        torch.testing.assert_close(future.injected, torch.ones(3))
+        cache.close()
+        self.assertFalse(pool.shared_refs)
+        self.assertTrue(all(slots[2] not in pool.live for *_, slots in records))
+        for _, _, cursor, _, _ in records:
+            pool.release(cursor.owned_kv_slots)
+        self.assertFalse(pool.live)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -8,6 +8,12 @@ from dataclasses import dataclass
 from collections.abc import Iterable
 
 
+def joint_core_backend(graph):
+    """Dispatch by actual captured backend, not Raven's historical field name."""
+    ouro = getattr(graph, 'ouro_joint_core', None)
+    return ouro if ouro is not None else getattr(graph, 'raven_joint_core', None)
+
+
 @dataclass(frozen=True)
 class JointTreeBudget:
     budget: int

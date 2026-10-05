@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 from copy import copy
+from inspect import signature
 from pathlib import Path
+from types import MethodType
 from typing import Any
 
 from tokenizers import Tokenizer
@@ -104,6 +106,60 @@ def use_recurrent_tokenizer_special_tokens(
 
     use_raven_tokenizer_special_tokens(model_config, tokenizer)
     use_ouro_tokenizer_special_tokens(model_config, tokenizer)
+
+
+def use_ouro_chat_defaults(
+    model_config: Any,
+    tokenizer: PreTrainedTokenizerBase | None,
+) -> None:
+    """Default checkpoint-owned Thinking chat templates to reasoning mode.
+
+    SGLang passes ``enable_thinking`` only when a chat request supplies it.
+    Ouro's released template otherwise silently renders its non-thinking
+    prefix. Patch only the owned tokenizer instance, never the checkpoint or
+    the HTTP request, and preserve explicit False/None and custom templates.
+    Raw token-ID requests and non-thinking model families are unchanged.
+    """
+    config = getattr(model_config, "hf_config", model_config)
+    if getattr(config, "model_type", None) != "ouro" or tokenizer is None:
+        return
+    template = getattr(tokenizer, "chat_template", None)
+    if (not isinstance(template, str) or "enable_thinking" not in template
+            or "<think>" not in template):
+        return
+    if getattr(tokenizer, "_loopspec_ouro_chat_defaults_installed", False):
+        return
+    original = tokenizer.apply_chat_template
+    parameters = tuple(signature(original).parameters)
+    template_position = parameters.index("chat_template") if "chat_template" in parameters else None
+
+    def thinking_chat(self, *args, **kwargs):
+        custom_template = kwargs.get("chat_template")
+        if template_position is not None and len(args) > template_position:
+            custom_template = args[template_position]
+        if custom_template is None:
+            kwargs.setdefault("enable_thinking", True)
+        return original(*args, **kwargs)
+
+    tokenizer.apply_chat_template = MethodType(thinking_chat, tokenizer)
+    tokenizer._loopspec_ouro_chat_defaults_installed = True
+
+
+def init_recurrent_tokenizer_manager(server_args, port_args, TokenizerManagerClass=None):
+    """Initialize the HTTP-owned tokenizer without altering SGLang templates.
+
+    Scheduler and detokenizer hooks do not reach this separate tokenizer.
+    Keep SGLang's template/parser initialization and return value intact;
+    install Thinking defaults and delimiter preservation before chat serving.
+    """
+    from sglang.srt.entrypoints.engine import init_tokenizer_manager
+
+    manager, templates = init_tokenizer_manager(
+        server_args, port_args, TokenizerManagerClass=TokenizerManagerClass,
+    )
+    use_ouro_tokenizer_special_tokens(manager.model_config, manager.tokenizer)
+    use_ouro_chat_defaults(manager.model_config, manager.tokenizer)
+    return manager, templates
 
 
 _PARSER_FOR_ARCHITECTURE = {

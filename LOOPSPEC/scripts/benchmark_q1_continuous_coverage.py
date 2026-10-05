@@ -69,7 +69,8 @@ def arms(include_bonus=False):
 
 def source_files():
     return sorted({*REPO.joinpath("sglang_recurrent").rglob("*.py"),
-                   *REPO.joinpath("scripts").rglob("*.py")})
+                   *REPO.joinpath("scripts").rglob("*.py"),
+                   *REPO.joinpath("configs").rglob("*.json")})
 
 
 def strict_source_digest():

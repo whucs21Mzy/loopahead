@@ -221,6 +221,10 @@ class RecurrentCudaGraphRunner(DecodeCudaGraphRunner):
         self.seq_lens = self.buffers.seq_lens
         self.out_cache_loc = self.buffers.out_cache_loc
         self.positions = self.buffers.positions
+        # Default-off read-only Raven coda experiment. Allocate before ordinary
+        # role capture; every graph has independent bounds (including trees).
+        from .q1_final_prefix_gpu import Q1FinalPrefixArena
+        self.q1_final_prefix = Q1FinalPrefixArena(self)
 
         original_bs = self.capture_bs
         original_compile_bs = self.compile_bs
@@ -372,6 +376,8 @@ class RecurrentCudaGraphRunner(DecodeCudaGraphRunner):
             for role in roles
             if self.model_runner.model.attention_layers[role]
         )
+        from .causal_group_attention import configure_causal_group_attention
+        self.causal_group_attn_backend = configure_causal_group_attention(self)
         # Diagnostic parity mode: make the ordinary one-token recurrent graph
         # use the same extend/TARGET_VERIFY family as the q1 tree and block.
         # Keep its metadata private: decode graphs and speculative graphs have
@@ -430,6 +436,14 @@ class RecurrentCudaGraphRunner(DecodeCudaGraphRunner):
                 self, causal=os.environ.get("LOOPSPEC_RAVEN_ORDINARY_CAUSAL_WIDE", "0") == "1",
                 carry=os.environ.get("LOOPSPEC_RAVEN_ORDINARY_K_CARRY", "0") == "1",
             )
+
+        if (os.environ.get('LOOPSPEC_RAVEN_STABLE_WAVEFRONT', 'off') != 'off'
+                or os.environ.get('LOOPSPEC_RAVEN_STABLE_WAVEFRONT_CAPTURE', '0') == '1'):
+            from .stable_wavefront import RavenStableWavefrontGraphs
+            core = getattr(self, 'raven_ordinary_core_k', None)
+            if core is None:
+                raise ValueError('stable wavefront capture requires ordinary CORE-K')
+            self.raven_stable_wavefront = RavenStableWavefrontGraphs(self, core)
 
         if os.environ.get("LOOPSPEC_RAVEN_PRIVATE_DECODE_GRAPHS", "0") == "1":
             from .raven_private_decode import RavenPrivateDecodeGraphs
@@ -685,10 +699,15 @@ class RecurrentCudaGraphRunner(DecodeCudaGraphRunner):
         if iterations > 1:
             self._active_role += f"_k{iterations}"
         key = ShapeKey(size=width, variant_label=self._active_role)
+        prefix_arena = self.q1_final_prefix
+        prefix_limits = (prefix_arena.control(('tree', width), width)
+                         if role == 'post' and prefix_arena.captured else None)
 
         def run_once():
             with forward_context(ForwardContext(attn_backend=attn)):
                 attn.init_forward_metadata_out_graph(batch)
+                if prefix_limits is not None:
+                    prefix_arena.apply(attn, prefix_limits)
                 if role == "pre":
                     state = model.pre_executor(ids, positions, batch)
                     return state.hidden, state.injected
@@ -751,6 +770,7 @@ class RecurrentCudaGraphRunner(DecodeCudaGraphRunner):
         req_pool_idx: int, prefix_len: int, cache_locs: torch.Tensor,
         hidden: torch.Tensor | None = None,
         injected: torch.Tensor | None = None,
+        *, q1_final_prefix_limits=None,
     ):
         """Replay one batched role without sharing mapping or attention buffers."""
         graph_stage = (0 if role == "core" else
@@ -777,6 +797,17 @@ class RecurrentCudaGraphRunner(DecodeCudaGraphRunner):
                 raise ValueError("Raven recurrent/post tree role needs both states")
             graph_hidden.copy_(hidden)
             graph_injected.copy_(injected)
+        arena = getattr(self, 'q1_final_prefix', None)
+        if role == 'post' and arena is not None and arena.captured:
+            control = arena.controls[('tree', width)]
+            if q1_final_prefix_limits is None:
+                # Other uses of the post graph (q2/final/block diagnostics)
+                # must never inherit the preceding q1 tree's read overlay.
+                control.zero_()
+            elif isinstance(q1_final_prefix_limits, torch.Tensor):
+                control.copy_(q1_final_prefix_limits)
+            else:
+                control.fill_(int(q1_final_prefix_limits))
         return backend.replay(key, batch)
 
     def _capture_q1_tree(self, node_count: int) -> None:
@@ -1451,6 +1482,14 @@ class RecurrentCudaGraphRunner(DecodeCudaGraphRunner):
             post returns logits. Python runs during warmup/capture only.
             """
             forward_batch.recurrent_role = role
+            grouped = getattr(self, 'causal_group_attn_backend', None) if role == 'recurrent' else None
+            if grouped is not None:
+                forward_batch.loopspec_attn_backend = grouped
+            elif getattr(getattr(forward_batch, 'loopspec_attn_backend', None),
+                         'loopspec_group_attention', None) is not None:
+                # Capture batches may be reused; pre/post do NOT inherit the
+                # core's grouped backend, which only accepts causal DECODE.
+                del forward_batch.loopspec_attn_backend
             if role == "recurrent" and self.q1_layer_trace_enabled:
                 forward_batch.loopspec_layer_trace = self.q1_layer_trace_normal
             if role == "recurrent" and hasattr(self, "q1_attn_normal_trace"):
@@ -1465,7 +1504,12 @@ class RecurrentCudaGraphRunner(DecodeCudaGraphRunner):
                 self._capture_mapping_and_attention_preamble(forward_batch)
             if role == "recurrent" and hasattr(self, "q1_attn_normal_core_input"):
                 self.q1_attn_normal_core_input[:bs].copy_(forward_batch.hidden_states)
-            output = forward(input_ids, positions, forward_batch, **kwargs)
+            if grouped is not None:
+                from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
+                with forward_context(ForwardContext(attn_backend=grouped)):
+                    output = forward(input_ids, positions, forward_batch, **kwargs)
+            else:
+                output = forward(input_ids, positions, forward_batch, **kwargs)
             self._capture_state_scatter(bs, role, output)
             return output
 
@@ -1699,9 +1743,16 @@ class RecurrentCudaGraphRunner(DecodeCudaGraphRunner):
         # graph-safe here. This restores the original mapping -> metadata ->
         # attention ordering without exposing per-role setup kernels between
         # token decisions.
-        getattr(
+        attn = getattr(
             forward_batch, "loopspec_attn_backend", self.attn_backend
-        ).init_forward_metadata_out_graph(forward_batch)
+        )
+        if getattr(attn, 'loopspec_group_attention', None) is not None:
+            forward_batch.loopspec_group_parents = values[MetadataRow.PARENT_REQUEST]
+            forward_batch.loopspec_group_copies = values[MetadataRow.MAPPING_COPY_LENGTH]
+        attn.init_forward_metadata_out_graph(forward_batch)
+        arena = self.q1_final_prefix
+        if forward_batch.recurrent_role == 'post' and arena.captured:
+            arena.apply(attn, arena.control(('ordinary', bs), bs))
 
     def begin_recurrent_request(self, allocated_slots: int) -> None:
         """Reset decode slot ownership/ring after this request's eager prefill.
@@ -1711,6 +1762,12 @@ class RecurrentCudaGraphRunner(DecodeCudaGraphRunner):
         earlier request GPU work must have completed before resetting the ring.
         """
         self.decode_slots.begin(allocated_slots)
+        grouped = getattr(self, 'causal_group_attn_backend', None)
+        if grouped is not None:
+            grouped.loopspec_group_attention.reset()
+        joint_counts = getattr(self, 'joint_group_attention_counts', None)
+        if joint_counts is not None:
+            joint_counts.zero_()
 
     def release_decode_slots(self, slots: Iterable[int]) -> None:
         """Recycle CPU-tracked KV IDs released by the branch manager.

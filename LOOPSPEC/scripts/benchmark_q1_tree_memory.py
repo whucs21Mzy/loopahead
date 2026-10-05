@@ -152,6 +152,10 @@ def main() -> None:
                         help="HTTP timeout per generation request, in seconds")
     parser.add_argument("--mem-fraction-static", type=float,
                         help="Forward the KV/model static memory fraction to SGLang")
+    parser.add_argument("--context-length", type=int,
+                        help="Bound serving KV/attention capacity for ALL modes; model RoPE is unchanged")
+    parser.add_argument("--prefill-buffer-tokens", type=int,
+                        help="Set SGLang chunked-prefill/eager input capacity for full-prompt recurrent prefill")
     parser.add_argument("--lengths", type=int, nargs="+", default=[64, 256, 512])
     parser.add_argument("--modes", nargs="+", default=["native", "static2", "online2"])
     parser.add_argument(
@@ -163,6 +167,8 @@ def main() -> None:
         help="LoopSpec second proposal depth (Raven recurrence-32 commonly uses 8)",
     )
     parser.add_argument("--tree-depth", type=int, default=3)
+    parser.add_argument('--tree-nodes', type=int,
+                        help='Explicit 1..64 budget for plain online trees; otherwise mode supplies the budget')
     parser.add_argument(
         "--raven-parallel-tree", action="store_true",
         help="use the experimental batched per-role Raven q1 verifier",
@@ -312,6 +318,10 @@ def main() -> None:
         parser.error(
             "tree-cached bonus wavefront without q2 overlap requires --raven-parallel-tree"
         )
+    plain_tree_modes = {'online4', 'online8', 'online12', 'online16', 'online32'}
+    if args.tree_nodes is not None and (
+            not 1 <= args.tree_nodes <= 64 or not set(args.modes) <= plain_tree_modes):
+        parser.error('--tree-nodes needs a 1..64 budget and a plain online tree mode')
     valid_modes = {
         "native", "native_sglang", "static2", "static32", "history2", "online2", "online2q2",
         "online16commitngram", "online16commitlogits",
@@ -380,6 +390,7 @@ def main() -> None:
             or args.history_span < 0 or (args.history_span and args.history_span < 4)
             or args.server_timeout < 1 or args.request_timeout <= 0
             or (args.mem_fraction_static is not None and not 0 < args.mem_fraction_static < 1)
+            or (args.context_length is not None and args.context_length < 1)
             or (args.min_mean_accepted is not None and args.min_mean_accepted < 1)):
         parser.error("lengths, breadth, and history support must be positive")
     if manifest_rows is not None:
@@ -429,6 +440,7 @@ def main() -> None:
         "server_timeout_seconds": args.server_timeout,
         "request_timeout_seconds": args.request_timeout,
         "mem_fraction_static": args.mem_fraction_static,
+        "context_length": args.context_length,
         "rounds": args.rounds,
         "lengths": args.lengths,
         "modes": args.modes,
@@ -691,6 +703,12 @@ def main() -> None:
             command += ["--dtype", args.model_dtype]
         if args.mem_fraction_static is not None:
             command += ["--mem-fraction-static", str(args.mem_fraction_static)]
+        if args.context_length is not None:
+            command += ["--context-length", str(args.context_length)]
+        if args.prefill_buffer_tokens is not None:
+            if args.prefill_buffer_tokens < 1:
+                raise ValueError('prefill buffer capacity must be positive')
+            command += ["--chunked-prefill-size", str(args.prefill_buffer_tokens)]
         if args.model_total_ut_steps is not None:
             command += [
                 "--json-model-override-args",
@@ -706,7 +724,8 @@ def main() -> None:
             command += [
                 "--echo-ngram", "4", "--echo-max-breadth", str(args.breadth),
                 "--echo-q1-tree-nodes", (
-                    "32" if mode in {
+                    str(args.tree_nodes) if args.tree_nodes is not None
+                    else "32" if mode in {
                         "online32", "online32early", "online32block", "online32commit",
                         "online32nogate", "online32commitnogate", "static32",
                         "online32adaptive", "online32adaptivecommit",

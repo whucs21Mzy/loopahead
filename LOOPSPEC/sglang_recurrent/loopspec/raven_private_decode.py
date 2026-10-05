@@ -24,9 +24,13 @@ from .graph_ops import allocate_decode_slots, copy_state_rows, update_request_ma
 from .metadata import DecodeStagingSlot, MetadataRow, payload_size, payload_views
 
 
-def private_triton_backend(source):
+def private_triton_backend(source, *, max_rows=None):
     if not isinstance(source, TritonAttnBackend):
         raise ValueError("private Raven DECODE currently requires Triton attention")
+    source_rows = source.cuda_graph_num_kv_splits.numel()
+    rows = source_rows if max_rows is None else max_rows
+    if isinstance(rows, bool) or not isinstance(rows, int) or not 1 <= rows <= source_rows:
+        raise ValueError('private attention rows must fit the source graph capacity')
     backend = copy(source)
     # Fresh graph state retains split policy/configuration, not scratch values.
     for name in ("kv_indptr", "qo_indptr", "mask_indptr", "window_kv_indptr"):
@@ -34,8 +38,11 @@ def private_triton_backend(source):
         if isinstance(tensor, torch.Tensor):
             setattr(backend, name, torch.zeros_like(tensor))
     backend.forward_metadata = None
-    backend.init_cuda_graph_state(source.cuda_graph_num_kv_splits.numel(),
-                                  source.cuda_graph_num_kv_splits.numel())
+    # Per-shape joint arenas only ever replay their exact batch width. Copying
+    # the source's MAX ordinary width for each shape multiplies long-context
+    # GQA split scratch by many unused rows (e.g. 64 instead of 9).
+    # Split policy/context, row strides and all real-query math stay unchanged.
+    backend.init_cuda_graph_state(rows, rows)
     return backend
 
 

@@ -41,3 +41,12 @@ def test_runtime_does_not_exchange_fused_k_for_smaller_tree():
 def test_default_budget_needs_no_joint_runtime():
     ex = LosslessLoopSpecExecutor.__new__(LosslessLoopSpecExecutor)
     assert ex._joint_q1_tree_budget(8) == 8
+
+
+def test_ouro_uses_its_actual_joint_backend_and_keeps_the_tree_in_the_batch():
+    ex = executor('cap', 9)
+    graph = ex.request.runner.decode_cuda_graph_runner
+    graph.ouro_joint_core = graph.raven_joint_core
+    del graph.raven_joint_core
+    assert ex._joint_q1_tree_budget(12) == 4
+    assert ex._q1_tree_coverage['tile_budget_reduced'] == 1

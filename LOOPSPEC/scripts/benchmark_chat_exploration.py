@@ -139,12 +139,24 @@ def build_command(root, out, gpu, family, spec, *, rounds, ids, cap):
     manifest = root/f"{'ouro' if family == 'ouro' else 'raven'}{'_normalized' if spec.get('normalized') else ''}_prompts.json"
     rows = json.loads(manifest.read_text())
     opts[opts.index("--first")+1] = str(spec["K"])
+    if spec.get('model_path'):
+        opts[opts.index('--model')+1] = str(spec['model_path'])
     if 'second' in spec:
         opts[opts.index('--second')+1] = str(spec['second'])
     memory_fraction = float(spec.get("mem_fraction_static", 0.55))
     if not 0 < memory_fraction < 1:
         raise ValueError('benchmark memory fraction must be in (0, 1)')
     opts[opts.index("--mem-fraction-static")+1] = str(memory_fraction)
+    if spec.get('context_length') is not None:
+        context_length = spec['context_length']
+        if isinstance(context_length, bool) or not isinstance(context_length, int) or context_length < 1:
+            raise ValueError('benchmark context capacity must be a positive integer')
+        opts += ['--context-length', str(context_length)]
+    if spec.get('prefill_buffer_tokens') is not None:
+        tokens = spec['prefill_buffer_tokens']
+        if isinstance(tokens, bool) or not isinstance(tokens, int) or tokens < 1:
+            raise ValueError('benchmark prefill buffer capacity must be a positive integer')
+        opts += ['--prefill-buffer-tokens', str(tokens)]
     if family != "ouro":
         env.update({"LOOPSPEC_RAVEN_POSITION_SEED": "0", "LOOPSPEC_RAVEN_FUSED_ROPE": "1",
                     "LOOPSPEC_RAVEN_SMALL_INVARIANT_GEMM": "1"})
@@ -171,13 +183,15 @@ def build_command(root, out, gpu, family, spec, *, rounds, ids, cap):
                "--port", str(49100+gpu), "--rounds", str(rounds), "--lengths", str(cap),
                "--modes", mode, "--prompt-manifest", str(manifest), "--save-output-ids",
                "--server-timeout", "1500", "--request-timeout", "240",
-               "--triton-kv-splits", "1", "--output", str(out), *opts]
+               "--triton-kv-splits", str(spec.get('triton_kv_splits', 1)), "--output", str(out), *opts]
     if not spec.get("forced"):
         command += ["--respect-eos", "--eos-token-ids", *map(str, rows[0]["eos_token_ids"])]
     if ids:
         command += ["--prompt-ids", *map(str, ids)]
     if spec.get("q1_only"):
         command += ["--q1-only"]
+    if spec['arm'] == 'fusion' and mode in {'online4', 'online8', 'online12', 'online16', 'online32'}:
+        command += ['--tree-nodes', str(spec['nodes'])]
     if spec.get("committed_only"):
         command += ["--committed-logits-only"]
     if spec.get("history_only"):

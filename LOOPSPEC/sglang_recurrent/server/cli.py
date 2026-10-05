@@ -10,6 +10,7 @@ from sglang.srt.entrypoints.http_server import launch_server
 from sglang.srt.server_args import ServerArgs
 
 from ..integrations.sglang import (
+    init_recurrent_tokenizer_manager,
     install_sglang_config_compatibility,
     use_ouro_tokenizer_special_tokens,
 )
@@ -488,6 +489,7 @@ def main():
 
     launch_server(
         server_args,
+        init_tokenizer_manager_func=init_recurrent_tokenizer_manager,
         run_scheduler_process_func=scheduler_target,
         run_detokenizer_process_func=run_recurrent_detokenizer_process,
     )

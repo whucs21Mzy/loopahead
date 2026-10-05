@@ -63,6 +63,936 @@ For comparable latency measurements, keep `max_running_requests: 1` and `num_con
 
 ## Inference
 
+### Recurrent TinyLlama-3T: full S32 Raven adaptation
+
+`models/Recurrent-TinyLlama-3T-train-recurrence-32` contains **844,171,264
+parameters** in one FP32 `model.safetensors` file. Its released forward is
+Llama-style **pre-norm**, despite the `SandwichBlock` class label: hidden2048,
+intermediate5632,32 Q /4 KV heads of width64,4 prelude layers,8 shared core
+layers and4 coda layers. Full S32 uses **264 logical attention/KV roles**.
+The ordinary and tree runtime keeps those recurrence roles separate; it does
+not transplant Huginn's core-layer count or OLMo's trained Q/K norms.
+RoPE is unscaled half-pair Llama rotation with theta10000, not the stale
+`rope_base=500000` field. Final normalization occurs after coda, not on entry.
+
+Runtime tokenizer alignment uses **BOS1 / EOS2 / no PAD** instead of the
+out-of-vocabulary Huginn IDs in the downloaded configs. This is a base
+completion model with **no official chat template**. Neither the checkpoint
+config, tokenizer files nor the released forward/cache source is edited.
+The strict independent reference loader now supports both single-file and
+sharded safetensors, checking every trained tensor and shape in both formats.
+
+`configs/raven_tinyllama_s32_k8.json` explicitly extends the current Raven
+profile, with S32/K8/q2=16,tree8/depth6/gate2,warmup32. It retains ordinary
+causal wide batches, K-step carry, two-source adapter, invariant projections,
+early q1 top-k updates, sibling q1 reuse, committed FINAL-prefix readout and
+**joined core/K/post CUDA graphs**. Accepted q1 inputs enter the ordinary
+remaining recurrence and are submitted only after FINAL selection. The old
+independent target-block execution path is not needed. Model geometry is
+checked before selecting this profile. OLMo-specific width tuning is not
+enabled, and this shared starting configuration is not claimed to be a
+TinyLlama-tuned optimum.
+
+```bash
+env -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY \
+    -u http_proxy -u https_proxy -u all_proxy \
+    HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
+  .venv/bin/python scripts/benchmark_raven_final_work.py \
+    --model models/Recurrent-TinyLlama-3T-train-recurrence-32 \
+    --preset configs/raven_tinyllama_s32_k8.json \
+    --root results/tinyllama_new --gpu 9 --context-length 2048 \
+    --cap 512 --rounds 2 --arms sglang,loopspec_kernels,fusion_off
+```
+
+Choose an idle GPU other than6 and a new results directory. All controls use
+the same S32, BF16 kernels, raw tokenizer-BOS prompts and normal EOS. Capacity
+must fit prompt, requested output and the speculative frontier within2048;
+no implicit context extension or truncation is performed. The benchmark
+archives source and saves complete `*_outputs.txt`, `*_outputs.json`, cycle
+and actual core-work counters. Its position-seed0 initializer is an explicit
+**diagnostic RNG-isolation policy**, not the released global-RNG policy.
+Independent HF runs keep these policies labelled separately.
+
+In `results/tinyllama_layers_bf16_gpu8_20261005_v1/`, strict loading followed
+by prefill and two single-token forwards at S32 matches the untouched
+released HF model **bit for bit** in all264 logical hidden/KV roles and
+logits when initial state and PyTorch SDPA are held identical. This is a
+model-math isolation test, not proof of serving-attention bitwise equality.
+The FP32 counterpart in `results/tinyllama_layers_fp32_gpu8_20261005_v1/`
+has maximum logits error1.15e-5 and identical three next-token IDs.
+Independent HF outputs under both initial policies are retained in
+`results/tinyllama_hf_reference_gpu7_20261005_v1/requests.json`.
+Assigned-GPU regression uses actual TinyLlama adapter/GQA/MLP trained weights,
+checks canonical row invariance including17/24/32 rows and changed-state
+CUDA graph replay;24 tests pass. The final CPU regression has2682 passing
+tests (407 assigned-GPU skips,32 subtests); see
+`results/tinyllama_cpu_regression_20261005_v2.xml` and
+`results/tinyllama_gpu_regression_gpu8_20261005_v1.xml`.
+
+The actual production-profile runs are
+`results/tinyllama_s32_k8_gpu9_20261005_v1/` (two rounds, cap256) and
+`results/tinyllama_s32_k8_cap512_gpu8_20261005_v1/` (one round, cap512).
+All corresponding complete output IDs match across AR, LoopSpec and fusion,
+including the code request's EOS2 at387 generated IDs in the longer test.
+The four position-initialized independent HF references also match the first
+96 output IDs of each AR request. Released global-RNG references are kept
+separate; they may differ, and are not a scheduling-parity control.
+
+The cap512 **baseline-defined non-periodic subset** retains multiplication,
+pencils and code (1408 decode tokens). The pipeline-explanation request is
+excluded: native AR already enters an exact period50 run at output119,
+lasting393 tokens. At cap256, fewer than four full periods have accumulated,
+so that automatic guard has not excluded it yet; do not treat its shorter
+screen's all-prompt85.19 tok/s as the primary quality-screened statistic.
+
+| Path, full S32 | Non-periodic tok/s | Arithmetic tok/s | Non-periodic mixed/code tok/s |
+|---|---:|---:|---:|
+| Native SGLang AR | 17.77 | 17.84 | 17.61 |
+| LoopSpec K8 | 61.58 | 62.21 | 59.97 |
+| Full-feature fusion K8 | 96.41 | 110.26 | 72.35 |
+
+Fusion is1.57x same-K LoopSpec and5.42x AR on this bounded subset. K8 pipeline
+cycles fall **1434 to749** (47.77%);682 extra non-root inputs reach ordinary
+FINAL submission, with empty cycles26 to23. Actual core model batches fall
+11472 to6024, but valid core row-iterations increase45608 to65448: joined
+computation improves batching rather than eliminating all tree arithmetic.
+The current remaining cost is extra proposal-row work, not a missing S32
+target or a disabled CUDA graph. This does not establish a universal tree
+optimum, a full benchmark result, or improved answer accuracy. The official
+HF model itself miscalculates the pencils answer and generates incorrect
+deduplication code; all raw text/IDs, including the excluded repeat, remain
+available. Aggregate proof and limits are in
+`results/tinyllama_adaptation_20261005_report.json`.
+
+### Same-stage shared-prefix attention (experimental, default off)
+
+`LOOPSPEC_CAUSAL_GROUP_ATTENTION=grouped` shares paged prefix indices
+and KV tile reads for **adjacent, same-role/stage causal chain rows**.
+The negative parent-row metadata is the proof of that relationship; equal
+positions alone never authorize sharing. Forks, gaps, padding and different
+recurrence depths remain independent. Each query keeps its own causal cutoff
+and native KV split boundaries. Model rows, recurrence count, KV ownership,
+CUDA graphs, streams and FINAL authorization are unchanged.
+
+`LOOPSPEC_CAUSAL_GROUP_MAX_ROWS` accepts 2/4/8 (default 4), and
+`LOOPSPEC_CAUSAL_GROUP_MIN_CONTEXT` defaults to 512. The opt-in
+`LOOPSPEC_CAUSAL_GROUP_JOINT=1` also groups certified ordinary/q1-tree
+chains in joined core graphs. Tree groups pack the terminal node's private
+ancestry, not suffix entries in a request mapping; ordinary and tree roots
+never merge. Joined K roles retain private attention scratch and independent
+role KV. Pre/post, standalone trees and independent block graphs are not
+changed. TP1, page1, BF16/FP16 plain-KV Triton are required; SWA, MLA,
+quantized KV and singleton TARGET_VERIFY diagnostics are not supported.
+
+MHA's original scalar BF16 Q*K and the grouped tensor-core algorithm round
+differently. Use `tensorcore_single` as the **ungrouped algorithm control**,
+and `grouped` with `LOOPSPEC_CAUSAL_GROUP_NATIVE_SINGLETONS=0` for its
+matched grouped arm. Always compare identical split counts and outputs;
+changing split count is a separate optimization, not a grouping gain.
+
+```bash
+.venv/bin/python scripts/benchmark_causal_group_attention.py \
+  --root results/causal_group_new --gpu 5 --context-tokens 2048 \
+  --cap 192 --rounds 2 --splits 8 \
+  --arms fusion_joint_tensorcore_single,fusion_joint_grouped_tensorcore,fusion_joint_tensorcore_repeat
+```
+
+Use an idle GPU other than 6. This archives/fixes source, saves all text/IDs,
+and reports `causal_group_attention_*` query/group/packed-index counters.
+Counters aggregate on GPU and are read only at request end; index counts are
+**not measured DRAM bytes**. Long-prefix full-prompt prefill gets an explicit,
+matched eager input capacity. Graph input size is not inferred from context
+capacity alone. The raw fixed-Q/K/V kernel runner is
+`scripts/probe_causal_group_attention.py`; its causal chain length is separate
+from group size so 2/4/8 tuning can keep the same input/state.
+
+GPU5/RTX3090 Ouro S4/K1, tree8/depth6/gate2, two controlled official-chat
+prompts, two rounds, cap192 found **no stable grouping speedup at ~2k input**.
+The ~8k-input follow-up showed a small 2.34% gain against the mean of its
+two same-algorithm controls, not a broad or substantial speedup:
+
+| Input prefix | Matched attention path | Ungrouped tok/s (two controls) | Grouped tok/s | Mean cycles/request |
+|---|---|---:|---:|---:|
+| ~2k | Ordinary only, split1 | 95.64 / 96.64 | 96.20 | 193.5 / 193.5 |
+| ~2k | Ordinary only, split8 | 117.51 / 116.74 | 118.00 | 192.5 / 192.5 |
+| ~2k | Ordinary + joined q1, split8 | 116.41 / 117.44 | 115.85 | 193.5 / 193.5 |
+| ~8k | Ordinary + joined q1, split8 | 63.28 / 62.73 | 64.48 | 211 / 211 |
+
+Each grouped/control pair matches all generated IDs. The ~2k joined split8
+experiment also matches its fresh LoopSpec control. Its joined-query coverage
+reaches 490/1208 (40.6%); total ordinary+joined index packing falls 11.3%.
+At ~8k, overall grouped-query coverage is 720/4438 (16.2%) and index packing
+falls 10.45%; both controls and the grouped arm use 844 real core batches
+over four requests. Cycles and model rows are unchanged by grouping.
+The ~8k original fusion already differs from LoopSpec (first differences at
+zero-based output 81/94); the tensor-core controls differ at 79/94. Therefore
+64.48 versus LoopSpec's 57.97 tok/s is **not** a matched-output speedup claim.
+The cause of that baseline divergence is not isolated by this experiment.
+Controlled raw warm-cache
+attention microbenchmarks show 1.60-3.12x **grouping-only** gains at split8
+(4/8 rows, 2k/8k prefixes), with bitwise-equal grouped and ungrouped tensor-core
+outputs. Split1 shows no material grouping gain. These are not end-to-end
+gains or cold-weight measurements. Native-MHA versus grouped-MHA can change outputs,
+so its apparent improvement must not be attributed solely to grouping.
+The feature remains **off**, with the existing best defaults untouched.
+
+Source, metrics and untruncated generated text/IDs are in
+`results/causal_group_model_ouro_gpu5_20261005_v3_control/`,
+`results/causal_group_model_ouro_gpu5_20261005_split8_control/`,
+`results/causal_group_model_ouro_gpu5_20261005_joint/`, and
+`results/causal_group_model_ouro_gpu5_20261005_joint_8k/`.
+The controlled primitive measurements are in
+`results/causal_group_attention_ouro_gpu5_20261005_final/report.json`.
+EOS was enabled, but all these responses hit cap192; this is a bounded
+timing/correctness screen, not complete-answer accuracy or a full benchmark.
+Raven ordinary/joined-K code is wired generically and 96-wide MHA plus
+GQA/fork/padding GPU primitives are tested; a Raven model A/B is not claimed.
+
+### Recurrent OLMo-2-0425: released post-norm math and recurrent serving
+
+`models/Recurrent-OLMo-2-0425-train-recurrence-32` is a 1,359,071,232-parameter
+retrofitted **base model**, not an instruction/chat model. The checkpoint has
+2048-wide hidden states, 16 Q / 16 KV heads of width 128, intermediate width
+8192, four prelude layers, six shared core layers and four coda layers. S=32
+therefore has **200 distinct logical attention/KV roles**, not 14 or 136.
+Layout selection uses trained Q/K-norm checkpoint keys, not the transplanted
+`SandwichBlock` configuration label. No downloaded weights/config files change.
+
+The OLMo adapter retains the native SGLang attention/KV implementation and
+post-norm residual order: `x + norm(attention(x))`, then
+`x + norm(MLP(x))`. Trained Q/K norms span the full projected vectors across
+heads, not individual heads. All released norms cast before their weight
+multiply; SiLU materializes before the gate multiply. OLMo uses **FP32 half-pair
+RoPE products**, unlike Llama's narrow half-pair path or Huginn's adjacent-pair
+path. The FP32 frequency table survives BF16 model conversion and is created
+on the serving device. Coda entry has no extra Huginn pre-normalization.
+
+Actual tokenizer BOS/EOS/PAD are **100257 / 100257 / 100277**. Runtime alignment
+replaces stale Huginn IDs in model/generation configuration only. Use raw
+completion inputs; the tokenizer supplies no official chat template. Unsupported
+scaled OLMo RoPE, Q/K bias and injection layouts fail closed rather than silently
+using a different model.
+
+On GPU5, with actual BF16 checkpoint weights, an identical initial hidden and
+identical PyTorch SDPA, prefill plus two single-token decode forwards matched
+the original downloaded HF forward/cache **bit for bit in all 200 hidden/KV
+roles and logits**. This isolates model mathematics, not serving attention
+kernel parity. The strict reference loader handles the released untied HF4
+constructor's missing HF5 metadata without replacing its forward/cache.
+See `results/olmo_layers_bf16_fp32rope_gpu5_20261005/`. Earlier pre-RoPE-fix
+differences remain recorded in `results/olmo_layers_bf16_gpu5_20261005/`.
+
+```bash
+.venv/bin/python scripts/benchmark_raven_final_work.py \
+  --model models/Recurrent-OLMo-2-0425-train-recurrence-32 \
+  --root results/olmo_new --gpu 5 --context-length 2048 \
+  --cap 64 --rounds 1 --arms sglang,loopspec_kernels,fusion_off
+```
+
+Use an idle GPU other than 6. The matched screen retains graphs, S32/K8/q2=16,
+normal EOS and identical BF16 kernels across all three serving arms. Fusion
+borrows the existing Raven tree8/depth6 settings; these are not tuned OLMo
+defaults. The benchmark's diagnostic position-seed state bank is explicitly
+reported and is not the released global-RNG initializer. Every arm saves full
+text/IDs, cycles, core work and repetition checks. Independent released/position
+HF output checks are separate from throughput comparisons.
+
+The GPU5/RTX3090 64-token screen (four raw-completion prompts, one round,
+normal EOS, context capacity 2048) completed all three arms with identical
+generated IDs, including EOS. Two requests stopped naturally and two hit cap64:
+
+| Path | Arithmetic tok/s | Mixed tok/s | Combined tok/s | Total K8 pipeline cycles |
+|---|---:|---:|---:|---:|
+| Native SGLang | 17.29 | 17.61 | 17.47 | N/A (227 AR decode steps) |
+| LoopSpec, kernel-matched | 50.21 | 53.85 | 52.17 | 251 |
+| Fusion, borrowed tree8/depth6 | 47.01 | 50.47 | 48.87 | 230 |
+
+Fusion reduced cycles 8.37% but increased valid core row-iterations from 7664
+to 11552 (+50.73%) and was 6.32% slower than LoopSpec. It is a working
+integration, not an OLMo tree-speedup claim or a tuned/full accuracy benchmark.
+No death-loop repetition was detected, but the base model made arithmetic and
+code errors shared by all serving arms. Complete outputs and frozen-source
+metrics are in `results/olmo_support_gpu5_20261005/`.
+
+Independent original-HF generation is recorded in
+`results/olmo_hf_reference_gpu5_20261005/`, with both matched position-bank and
+released global-RNG initialization. With the matched position bank, two of
+four complete output-ID sequences matched serving exactly; pencils first
+diverged at zero-based token 29 and pipeline at token 14. The HF top-two
+margins there were 0.125 and 0.0625. These near-tied choices are compatible
+with backend numerical drift, but its kernel source is not isolated here.
+This is not a claim of full HF/serving bitwise parity. Both HF initialization
+policies reproduced the incorrect pencil answer (329/47 instead of 343/49)
+and faulty deduplication code, so those errors are not unique to fusion.
+Released-RNG versus position-bank output differences also mix initialization
+and kernel effects and must not be used as a pure attention-parity test.
+
+The matched runner now consumes the explicit, source-archived
+`configs/raven_huginn_best.json` for **all Raven layouts**, including OLMo.
+It fixes the current tested Huginn S32/K8/q2=16, tree8/depth6/gate2/warmup32
+profile, not just its tree shape. This includes joined ordinary/tree core,
+K-step capture with carry, joined post, ordinary causal multi-input submission,
+selective repair continuation and bounded reuse of already-computed correction
+hidden/KV. The explicit repair gain is 0.0125. Failed FINAL-yield caps,
+same-context snapshot reuse and independent bonus/private verifiers stay off.
+This is an inherited tested Huginn policy, not a universal OLMo optimum or
+a claim that q2=16 is best on every task. Other target recurrence counts are
+rejected by this S32 preset rather than overwritten.
+
+The initial OLMo screen already exercised those scheduling optimizations:
+41 tree calls joined ordinary core (328 independent model calls avoided),
+37 used K-step joint graphs, 39 post model calls were merged, and computed
+corrections avoided 64 local q1 row-iterations. These are not additional
+net row savings to subtract from the measured work again. Row merging saves
+calls; its tree rows must still be counted.
+
+Two layout-specific kernel gaps are now filled behind the same shared
+opt-in flags: `LOOPSPEC_RAVEN_FUSED_ROPE=1` invokes a **one-kernel OLMo
+FP32 half-pair rotation**, with separate contiguous Q/K outputs, no FMA and
+the original FP32 trig table; it never substitutes Huginn adjacent pairs.
+`LOOPSPEC_RAVEN_FUSED_RMS=1` also covers OLMo's trained full-vector Q/K
+norms, retaining the deterministic reduction and narrow-before-weight cast.
+The low-level server defaults and checkpoint weights are unchanged.
+
+`summary.json` now contains `core_path_audit`: actual joint/K/post use,
+measured core batches, all q1 target rows and cache reuse. Configuration JSON
+is part of the frozen source digest and archive, so changing a preset between
+arms cannot silently produce a mixed-configuration comparison. The same
+benchmark command above uses this profile automatically; select
+`--arms sglang,loopspec_kernels,fusion_off` for the best-profile comparison
+without the experimental budget-cap arm.
+
+The best-profile GPU5 follow-up is in
+`results/olmo_huginn_best_gpu5_20261005/`: four raw-completion prompts,
+two rounds, cap64, normal EOS, identical optimized kernels and capacity2048.
+All 24 complete output sequences match across serving paths and also match
+the corresponding previous-kernel output. The archived preset fingerprint
+is recorded in every arm. Operator verification passed 17 assigned-GPU
+tests; the full CPU regression passed 2534 tests (348 skips).
+The fused-rotary same-SDPA 200-role model audit is in
+`results/olmo_best_layers_gpu5_20261005/`; all hidden/KV/logit comparisons
+remain bitwise exact. This diagnostic uses native norm fallbacks; the
+Q/K norm fusion has its own bitwise operator tests and serving-ID check.
+
+| Path | Arithmetic tok/s | Mixed tok/s | Combined tok/s | K8 cycles | Valid core row-iterations |
+|---|---:|---:|---:|---:|---:|
+| SGLang AR | 18.88 | 19.15 | 19.03 | N/A (454 AR steps) | 14528 |
+| LoopSpec, kernel-matched | 55.11 | 59.27 | 57.35 | 502 | 15328 |
+| Fusion, shared Huginn best | 59.74 | 56.37 | 57.82 | 460 | 23104 |
+
+The combined +0.83% fusion difference is essentially parity in this bounded
+screen, not an established stable speedup. Arithmetic improves about8.39%,
+but mixed regresses about4.90%. Fusion used 82 joint tree calls, 74 joint
+K groups and 78 joined post calls, avoiding 656 independent core-model
+invocations and 128 local correction-q1 row-iterations. Cycles fall8.37%,
+yet total valid row work remains50.73% higher. None of these avoided-work
+counters may be subtracted again. Compared with the earlier screen,
+scheduling and row/cycle counts per round are unchanged; between-run timing
+improvements are not a separately isolated kernel A/B or a full benchmark.
+
+#### OLMo core-efficiency follow-up (GPU9, 2026-10-05)
+
+Two execution gaps were corrected without changing the target model. Native
+`Olmo2Attention` called `q_norm.forward_native` / `k_norm.forward_native`,
+bypassing the installed fused-norm dispatch in TP1 serving. The adapter now
+uses those existing norm modules when fused RMS is selected; setting
+`LOOPSPEC_OLMO_QK_NORM_DISPATCH=0` retains the former native entry point.
+The joint K-step graph also defaulted to only eight ordinary rows, despite
+the joint core allowing sixteen. Its default now inherits
+`LOOPSPEC_RAVEN_JOINT_Q1_MAX_NORMAL` (16), with an explicit
+`LOOPSPEC_RAVEN_JOINT_Q1_K_MAX_NORMAL` override still available. In a fixed
+K8 screen this eliminated 70 core graph launches with unchanged cycles,
+row work and output IDs; measured throughput improved about2.6%.
+
+`scripts/benchmark_raven_core_efficiency.py` retains matched numerical
+kernels, S32, normal EOS, full text/IDs and per-request work. Every K value
+has its own preceding LoopSpec control. Complete outputs are also checked
+against the first K8 control. The primary `validated_output` aggregate uses
+the *baseline* to exclude requests containing at least64 exact periodic
+tokens, applies the same exclusion to every candidate, and separately
+checks candidate repetition and exact IDs. Raw outputs are never removed.
+This stricter guard matters: the pipeline prompt starts death-repeating
+heading numbers after its initial explanation, equally in all three serving
+paths. Raw combined speed on that request is not evidence of useful speedup.
+
+The two-round cap256 comparison is in
+`results/olmo_core_efficiency_gpu9_20261005_v3/`. The primary subset has three
+non-periodic prompts per round and 712 total decode tokens (multiplication,
+pencils, deduplication). Arithmetic stops at EOS; cap256 is an upper bound,
+not a fixed output length. S32 and q2=16 stay fixed:
+
+| Path | K | Validated tok/s | Pipeline cycles | Valid core row-iterations |
+|---|---:|---:|---:|---:|
+| SGLang AR, kernel-matched | N/A | 19.57 | N/A (712 AR steps) | 22784 |
+| LoopSpec | 8 | 63.30 | 746 | 23360 |
+| Fusion, repair off / joint K width16 | 8 | 75.22 | 578 | 31136 |
+| LoopSpec | 4 | 97.87 | 804 | 24888 |
+| Fusion, repair off / joint K width16 | 4 | 103.09 | 670 | 30096 |
+| Fusion, compact tree4/depth4 | 4 | 100.23 | 702 | 27680 |
+
+All complete serving output-ID sequences match, including the excluded
+request and EOS. K8 fusion improves18.84% over its own control; K4 improves
+only5.33%. The higher absolute K4 speed is mainly a pipeline-granularity
+effect, **not** a 1.63x ECHO-only claim against the K8 control. Within K4,
+cycles fall16.67% but row work rises20.93%, limiting the benefit. Smaller
+trees or a narrow-only spine did not beat tree8 in the preceding screen.
+These are bounded tuning data, not a full benchmark or answer-accuracy
+claim: pencils still has the model's incorrect arithmetic and deduplication
+still has incorrect code. Both are shared by the native control.
+
+There is also an opt-in OLMo-only three-kernel Q/K norm/RoPE path,
+`LOOPSPEC_OLMO_QK_ROPE=1`, in `sglang_recurrent/modeling/olmo_qk_rope.py`. It combines Q/K
+FP32 squares into one row-independent mean invocation and fuses weighted
+normalization with half-pair rotation, eliminating the normalized Q/K output
+buffers. It preserves both narrow casts, trained full-vector norms, FP32
+trig/products and no-FMA rotation. TP>1, GQA, non-deterministic execution,
+CPU and unsupported norm/dtype inputs retain their original paths. The
+serving low-level default is still off. `--qk-rope 1` on the efficiency
+runner applies it to **every** arm, including native controls; never give
+only fusion a faster numerical kernel in a method comparison.
+
+Assigned-GPU verification passed46 tests, including BF16/FP16/FP32,
+packed Q/K, rows0/1/3/8/16/24 and mutated CUDA-graph replay, bitwise against
+native norm followed by rotation. The full CPU suite passed2549 tests
+(371 GPU skips, 32 subtests). Fixed-input graph replay measured about
+5.3–6.1 microseconds versus11.4–12.0 for the former seven-kernel sequence.
+This is a **local kernel** result, not an end-to-end 2x speedup.
+
+The end-to-end follow-ups keep this kernel identical in every arm:
+`results/olmo_core_efficiency_gpu9_20261005_v4_fused/` tests gate3 and the
+delayed FINAL-yield cap; `..._v5_warm/` tests warmup64/96 and the joint
+tile-width budget; `..._v6_prefix/` tests native/prompt q1 coda prefixes.
+All complete IDs match their own controls and the K8 control. None of the
+smaller-tree, later-warmup, tile-budget or FINAL-yield-cap variants beat the
+uncapped tree8/gate3 policy on the primary non-periodic subset.
+
+The inherited Huginn committed-FINAL-prefix policy is not uniformly better
+for OLMo. On multiplication it changed q1 agreement from42/42 to40/42,
+adding two rejections and six K4 cycles each. Turning it off restored the
+native agreement and cycles without losing ordinary/tree graph merging.
+The bounded fastest profile is now explicit in
+`configs/raven_olmo_s32_k4.json`: S32/K4/q2=16, tree8/depth6/reserve2,
+gate3/warmup32, joint K width16, q1 updates, no costly ordinary repair or
+sibling-cache policy, native q1 coda prefixes and fused QK/RoPE. It retains
+the ordinary causal multi-input wavefront and complete FINAL verification.
+It **does not** replace the shared Huginn defaults or silently change target
+iterations. The profile is restricted to trained `olmo_post` checkpoint
+layouts. Its fingerprint includes both its sibling base JSON and overrides;
+both files are frozen in the source archive.
+
+```bash
+.venv/bin/python scripts/benchmark_raven_final_work.py \
+  --model models/Recurrent-OLMo-2-0425-train-recurrence-32 \
+  --preset configs/raven_olmo_s32_k4.json \
+  --root results/olmo_tuned_new --gpu 9 --context-length 2048 \
+  --cap 256 --rounds 2 --arms sglang,loopspec_kernels,fusion_off
+```
+
+The v6-prefix two-round comparison's non-periodic subset is:
+
+| Path | K | Validated tok/s | Total pipeline cycles | Valid core row-iterations |
+|---|---:|---:|---:|---:|
+| LoopSpec | 8 | 64.83 | 746 | 23360 |
+| LoopSpec | 4 | 99.84 | 804 | 24888 |
+| Fusion, native q1 prefix | 4 | 107.61 | 658 | 29360 |
+| Fusion, prompt FINAL prefix | 4 | 106.11 | 666 | 29656 |
+
+The native-prefix policy is7.79% faster than **same-K** LoopSpec, with18.16%
+fewer cycles but17.97% more valid row work. Complete IDs and q1/FINAL
+agreement match LoopSpec (698/712), so the benefit is not from new output
+repetition or extra q1 failures. The separate fixed-K8 v4 control measured
+64.79 vs76.70 tok/s (+18.39%). Neither result establishes a universal or
+multiple-fold ECHO speedup. On non-periodic code, native-prefix K4 fusion
+measures117.57 vs103.59 tok/s (+13.50%), while multiplication still regresses
+90.41 vs98.21 due to root-only tree work. The dominant remaining limitation
+is useful draft coverage: the K8 code request's67 tree calls included37
+root-only paths despite100% survival of its136 accepted inputs. Accepted
+quality is high; too many verified tree rows never become extra FINAL inputs.
+All output text, including the excluded periodic request and the base
+model's arithmetic/code errors, remains available as `*_outputs.txt`.
+
+The named preset was then actually rerun through its production benchmark
+entry point, not just parsed: `results/olmo_tuned_preset_gpu9_20261005/`.
+All three paths use the same new kernels, S32, diagnostic position seed0,
+capacity2048, cap256 and normal EOS, two rounds. On the same baseline-defined
+non-periodic subset, SGLang AR measures20.10 tok/s, same-K4 LoopSpec100.07,
+and fusion105.64 (+5.56%, 5.26x AR). The previous107.61 fusion measurement
+is retained, not substituted for this lower confirmation result. Cycles and
+valid rows are identical in both fusion runs:658 and29360. There are146
+extra ordinary-wavefront FINAL inputs, exactly matching the146-cycle
+reduction against804, so multi-input submission is real. Extra tree row work
+still limits end-to-end speedup. All24 complete output sequences match,
+including the excluded request and EOS. The source-integrity check passes.
+`raven_validated_output.py` now provides the same strict baseline-defined
+aggregate in both benchmark entry points, and late AR/LoopSpec parity updates
+do not invent a speed ratio before the control exists. Final regression:
+2559 CPU tests pass (371 GPU skips, 32 subtests);46 assigned-GPU tests pass,
+including integer-view checks of signed-zero bits and changed-input graph
+replay. GPU9 is released after tests. No full-suite accuracy/speed claim is
+made from this bounded experiment.
+
+#### OLMo core-row pruning follow-up
+
+`q1_row_pruning.py` adds an **opt-in** request-local proposal-row controller.
+`LOOPSPEC_Q1_TREE_ROW_PRUNING=prune` learns only from the already-read selected
+q1 path: children of an unvisited parent are censored, not classified as
+rejections. The default `edge` policy keys token transitions and provenance;
+`LOOPSPEC_Q1_TREE_ROW_PRUNING_POLICY=role` shares evidence by depth, builder
+sibling order and source, preserving the primary chain and the first two root
+candidates. Builder order is not an exact current-context verifier-logits rank.
+Neither policy authorizes FINAL tokens or reuses hidden/KV across contexts.
+Periodic full-tree probes recover from context changes. Compaction remaps
+every ancestor mask/path/diagnostic field before GPU allocation. If the result
+does not use a smaller captured graph, all original candidates are retained.
+`q1_tree_shape_*` remains the pre-pruning builder description; evaluated node
+and row totals are `q1_tree_nodes`/`q1_total_target_rows`, with the delta exposed
+under `q1_tree_row_pruning_*` rather than conflating proposed and executed work.
+
+The maximum proposal budget remains 8 in the adaptive arm. Its tested options
+are observations 6, window 32, probe interval 4 and captured widths 1/4/6/7/8.
+Target S32, K4, native q1 prefix, ordinary causal multi-input continuation and
+joint core/K/post graphs remain intact. The experiment does **not** disable
+graphs or replace the wavefront with an independent block execution path.
+
+`results/olmo_core_rows_gpu9_20261005_v8_roles/` is a completed two-round
+GPU9 screen, cap256/normal EOS, same numerical kernels throughout. Primary
+statistics use the same three baseline-defined non-periodic prompts (712
+decode tokens); the periodic pipeline request is retained but excluded.
+
+| Path | Validated tok/s | K4 cycles | Valid core row-iterations | Actual core model batches |
+|---|---:|---:|---:|---:|
+| LoopSpec K4 | 99.93 | 804 | 24888 | 3216 |
+| Existing 8-node fusion | 108.37 | 658 | 29360 | 2680 |
+| Additional width buckets only | 105.68 | 658 | 29304 | 2680 |
+| Role-adaptive pruning, max8 | 105.83 | 658 | 29224 | 2680 |
+| Fixed7, reserve1, depth6 | 107.35 | 662 | 28608 | 2696 |
+| Fixed6, reserve1, depth6 | 107.55 | 662 | 27968 | 2680 |
+
+Fixed6 removes4.74% of valid row work, but loses four extra FINAL inputs and
+adds four cycles; it does not establish a throughput improvement. Role
+pruning preserves146 extra FINAL inputs and658 cycles, removing20 proposal
+nodes/graph rows (80 core row-iterations) against its **own** extra-bucket
+control. Its105.83 vs105.68 tok/s difference is not a meaningful speedup.
+Actual core model batches do not decrease. All56 complete output sequences
+match the same target, including the excluded periodic request and EOS.
+The old 8-node preset and shared Huginn defaults are therefore unchanged.
+
+The first v7 screen completed six arms but its final fixed6 arm failed before
+serving: the worker derived8 nodes from the `online8` mode name despite a6-node
+specification. It is not a completed seven-arm result or valid fixed6 timing.
+The benchmark now forwards explicit `--tree-nodes` for plain online modes,
+and serving logs preserve the new pruning counters. V8 actually exercises
+the specified6/7-node budgets. Full text/IDs, source/configuration archives and
+core ledgers remain in each result directory.
+
+The projection-width diagnostic now accepts `--model`, `--rows` and `--packed`.
+It uses checkpoint matrix **dimensions**, synthetic fixed inputs/weights and
+packed GPU graph replays; it is **not** a whole-core or end-to-end measurement.
+`results/olmo_joint_row_gemm_bits_gpu9_20261005.json` contains40 comparisons
+of M16/M32 tiles and singleton rows, all exact under integer bit views. Their
+timing advantage varies across widths/repeats, so a kernel-level percentage
+must not be extrapolated to decoding speed. The matched core-efficiency
+runner supports `--gemm-tile 16`, applying it to **every** control and fusion
+arm rather than crediting an unmatched numerical-kernel change to ECHO.
+
+The completed two-round full-serving tile16 check is
+`results/olmo_core_rows_gpu9_20261005_v9_tile16/`. Its non-periodic results are
+LoopSpec K4 100.04 tok/s, 8-node fusion106.89, fixed6 fusion107.71 and fixed7
+fusion107.20. Work/cycles are identical to the corresponding V8 arms; all40
+complete sequences agree. It does not show a stable end-to-end improvement
+from the synthetic projection benchmark, so the inherited tile policy is
+not changed on that evidence alone.
+
+The completed joint-width follow-up is
+`results/olmo_core_rows_gpu9_20261005_v10_joint24/`, again two rounds with
+the inherited adaptive32 tile policy on every arm. Increasing joint capture
+capacity to 24 does not widen the ordinary wavefront or add speculative rows;
+it lets existing batches larger than 16 join the tree core instead of falling
+back to a separate tree forward.
+
+| Path | Validated tok/s | K4 cycles | Valid core row-iterations | Actual core model batches |
+|---|---:|---:|---:|---:|
+| LoopSpec K4 | 99.74 | 804 | 24888 | 3216 |
+| Existing 8-node fusion, joint cap16 | 107.82 | 658 | 29360 | 2680 |
+| 8-node fusion, joint cap24 | 97.77 | 658 | 29360 | 2632 |
+| Fixed6, reserve1, joint cap24 | 108.06 | 662 | 27968 | 2648 |
+
+Joint cap24 covers all 168 tree calls rather than 156, removes 48 actual core
+model batches, and preserves the same 146 extra FINAL inputs and 658 cycles
+in the 8-node arm. Nevertheless, its throughput drops 9.3%; fewer launches
+are not evidence that the wider combined computation is faster. Fixed6 with
+cap24 removes 4.74% of valid row work and 32 core batches relative to the
+original 8-node arm, but its 0.23% throughput difference is not a stable
+improvement and it still adds four cycles. All 40 complete output sequences
+match. No pruning, node-budget, joint-width or tile experiment from this
+screen is promoted to the preset. The remaining priority is real GPU cost
+per committed token, not graph launch count alone.
+
+A post-screening CPU regression fixes role evidence attribution after tree
+compaction: original builder sibling ordinals now travel with retained nodes,
+including through repeated compaction. Removing candidate 3 must not teach
+candidate 4's feedback as candidate 3. This metadata is not a verifier-logits
+rank, a GPU input or FINAL authorization. The serving results above retain
+their frozen source archives; they do not claim GPU validation of this later
+experimental-pruning-only correction.
+Final CPU regression: 2588 passed, 371 skipped and 32 subtests passed, recorded
+in `results/olmo_core_rows_cpu_20261005_v11_ordinals.xml`. Across the completed
+V8/V9/V10 screens, all 136 full output sequences also match the V8 target
+IDs, including EOS and the excluded periodic request. Output identity is not
+answer accuracy: pencil and deduplication errors are shared with the target.
+GPU9 is released after the serving experiments.
+
+#### OLMo real-width joint core cost
+
+`scripts/benchmark_raven_joint_cost.py` now samples **actual** ordinary widths,
+tree widths, mixed ordinary start stages and complete role-specific KV from
+normal-EOS generation. It does not pad a fixed four-node example to simulate
+larger candidate budgets. The opt-in `LOOPSPEC_RAVEN_JOINT_COST_DIR` diagnostic
+captures private graph inputs/outputs, attention scratch and staging before
+prefill, then restores all writable hidden/injected banks, token/position
+banks, role mappings, KV destinations and GPU allocation cursor before every
+replay. CPU KV ownership and production graph input digests must stay intact.
+Restoration, warmups and an enqueue guard are outside the GPU event interval.
+
+The three controls keep every real K iteration and identical causal metadata:
+one joined model batch, two serial model partitions, and two disjoint model
+partitions on fork/join CUDA streams. Ordinary causal queries remain together;
+only the independent tree partition forks. Both branches finish before the
+next role updates shared attention indices. This last control is **not** the
+original independently staged tree/ordinary two-stream path: it isolates model
+grouping while preserving common packing and one graph replay. Full K graphs,
+single-step full graphs, and single-step model-only graphs are measured. The
+model-only control must produce the same hidden/KV as its full-step control.
+
+```bash
+.venv/bin/python scripts/benchmark_raven_joint_cost.py \
+  --model models/Recurrent-OLMo-2-0425-train-recurrence-32 \
+  --root results/olmo_joint_cost_new --gpu 9 \
+  --context-length 2048 --cap 256 --repeats 8 --limit 32
+```
+
+`results/olmo_joint_cost_gpu9_20261005_v2_parallel/` completed 32 actual
+state/shape/prefix-bucket cases, covering 104 of 109 joint calls and 20
+observed (ordinary width, tree width) combinations. Each case uses eight
+timed samples per scope/mode in three cyclically interleaved rounds. Those
+rounds replay one fixed state, not three independent prompts. All 864 scope
+records retain bit-identical hidden/KV across controls at matching scopes; every live state is
+restored exactly. The complete diagnostic outputs agree with fresh joined
+and LoopSpec controls, including EOS and the retained periodic request.
+The diagnostic arm's wall time/TPS is explicitly **ineligible**.
+
+Representative K4 GPU medians (milliseconds; same state within each row):
+
+| Ordinary rows | Tree rows | Prefix | Joined | Serial split | Fork/join split |
+|---:|---:|---:|---:|---:|---:|
+| 8 | 8 | 139 | 6.094 | 11.718 | 11.170 |
+| 9 | 8 | 159 | 7.305 | 11.777 | 11.231 |
+| 14 | 8 | 147 | 7.186 | 11.873 | 11.316 |
+| 17 | 8 | 115 | 7.050 | 12.898 | 12.230 |
+| 22 | 8 | 133 | 7.203 | 12.942 | 12.268 |
+
+All sampled cases prefer joining by more than 3% in every timing round and
+against both alternatives. No measured shape justifies dropping ordinary
+rows or partitioning the model. Unseen widths/longer prefixes are not thereby
+validated. `cost_summary.json` records the per-context and aggregate shape
+recommendations; it does not silently change runtime admission or presets.
+Within the **single core step GPU interval**, model/partition work accounts
+for a median 98.59% (range 98.26%..99.24%). This is not a whole-decode cost
+breakdown and excludes CPU preparation, pre/post graphs and consumer waits.
+The observed 16-to-17 total-row jump coincides with the adaptive GEMM tile
+boundary, but those rows have different real input states/prefixes; attribution
+to tile size still needs a same-state whole-core tile ablation.
+
+Two fresh uninstrumented serving screens (V1 and V2), pooled over the same
+712 non-periodic decode tokens, give LoopSpec K4 99.75 tok/s, cap16 fusion
+105.74 and cap24 fusion 107.40. Both fusion arms use 658 cycles; cap24 reduces
+core model batches 2680 to 2632 without changing the 29360 valid row-iterations.
+The earlier V10 cap24 slowdown is **not consistently reproduced**; it cannot
+establish an intrinsic wide-graph penalty. The current cap24 gain is only
+1.57%, not a substantial acceleration, so the original preset remains intact.
+Each screen saves complete model text/IDs, source archives and configuration
+digests. Final CPU regression: 2607 passed, 371 skipped, 32 subtests passed
+(`results/olmo_joint_cost_cpu_20261005_v2.xml`). GPU9 is released.
+
+The same probe supports `--probe-kind tiles` for a **paired real-state**
+projection-tile ablation. It captures joined native-policy, forced-M16 and
+forced-M32 graphs, without changing physical widths, padding inputs, changing
+attention, dropping tree candidates or removing K iterations. Both ordinary
+GEMMs and the two-source adapter use a context-local capture override; the
+installed production policy and environment are untouched. Actual launch
+shapes, tiles and counts are audited outside timing. Missing tile coverage,
+different row counts/projection work or incomplete timing matrices fail closed.
+The forced controls must match native hidden/KV bit-for-bit before a tile
+recommendation is valid. The native arm also checks timing against the forced
+control with the same tile. Different width cases still contain different
+prefixes/stages: only comparisons **within a case** isolate the tile effect.
+
+```bash
+.venv/bin/python scripts/benchmark_raven_joint_cost.py \
+  --model models/Recurrent-OLMo-2-0425-train-recurrence-32 \
+  --root results/olmo_joint_tiles_new --gpu 9 \
+  --context-length 2048 --cap 256 --repeats 8 --limit 32 \
+  --probe-kind tiles
+```
+
+`cost_summary.json` contains same-state full-K and single-step costs, M32/M16
+ratios, audit validation and numeric parity. Instrumented wall TPS is not an
+end-to-end tile speedup; fresh serving controls and complete model text/IDs
+are saved separately by the runner. The default tile policy remains unchanged.
+
+`results/olmo_joint_tiles_gpu9_20261005_v1/` completed 32 real-state cases,
+covering 104/109 joint calls and 20 observed ordinary/tree width pairs. Each
+scope/control has eight timed samples in three cyclically interleaved rounds.
+All 864 scope records have bit-identical hidden/KV across tile controls, every
+live state restores exactly, and complete diagnostic output IDs match the
+fresh adaptive joined and LoopSpec controls. Projection launch audits include
+adapter 4096->2048 and each recurrent layer's QKV 2048->6144, output
+2048->2048, gate/up 2048->16384 and down 8192->2048 matrices. Audited launch
+counts include two capture warmups plus the capture itself, not extra runtime
+model work; the counts/shapes are identical across controls except M tile.
+Native vs its matching forced-tile K timing differs by at most 0.40%.
+
+Full K4 GPU medians in milliseconds (same actual state within each row):
+
+| Total physical rows | Ordinary + tree | Prefix | Forced M16 | Forced M32 |
+|---:|:---:|---:|---:|---:|
+| 16 | 8 + 8 | 139 | 6.093 | 7.351 |
+| 17 | 9 + 8 | 159 | 7.385 | 7.293 |
+| 22 | 14 + 8 | 147 | 6.984 | 7.203 |
+| 24 | 16 + 8 | 160 | 6.883 | 7.220 |
+| 30 | 22 + 8 | 133 | 6.718 | 7.154 |
+
+The 16-to-17-row cost step persists with forced M16: switching to M32 alone
+is **not** its cause. At 16 rows M32 is 20.66% slower; at 17 rows M16 is
+1.26% slower, not a remedy for that step. This is consistent with M16 needing
+a second M tile above 16 rows and M32 already doing 32-lane tile work; kernel
+resource/weight traffic costs need further profiling, not inference from a
+cross-case cost difference. At sampled 22..30-row states M16 saves roughly
+3.0%..6.2% of full K GPU time, with a >3% pairwise winner in every round.
+21 cases prefer M16 by that conservative criterion and 11 are uncertain;
+the latter include 17..21 rows. This is a shape-dependent opportunity, not
+evidence for changing every wide graph to M16 or shrinking the tree budget.
+Longer prefixes, unobserved widths and other GPUs are not validated here.
+
+Fresh uninstrumented controls give LoopSpec K4 99.52 tok/s, cap16 fusion
+108.02 and cap24 fusion 108.01 over 356 non-periodic decode tokens. Cycle
+counts are 402/329/329 respectively; no tile-throughput improvement is being
+claimed because the forced tile variants run only in the diagnostic. Complete
+model text is in `fusion_K4_joint24_outputs.txt` with IDs in its JSON sibling.
+Target answer/code errors and the periodic request are retained, not silently
+corrected; the periodic request is excluded from primary speed statistics.
+CPU regression: 2635 passed, 383 skipped, 32 subtests passed. Additional GPU
+GEMM/adapter tests: 136 passed, including both tiles, bias/non-contiguous
+operands and K-boundary cases. Result XML files are
+`results/olmo_joint_tiles_cpu_20261005_v1.xml` and
+`results/olmo_joint_tiles_gpu_unit_20261005_v1.xml`. GPU9 is released.
+
+The throughput opt-in is `LOOPSPEC_RAVEN_JOINT_Q1_M16_WIDTHS`, a list of
+**exact physical ordinary+tree model widths**, not a normal-row cap or a
+change to active tree nodes. An empty/unset value preserves the native tile
+policy. The measured OLMo/3090 candidate is `22,23,24,25,26,28,30`; unmeasured
+widths (including 27/29/31/32) remain native. Only joined recurrent model
+calls in single-step and complete-K graphs override M16 during capture.
+Standalone ordinary/tree and pre/post graphs, attention, K, state/KV ownership
+and replay staging remain unchanged. This table is opt-in and is not a
+performance claim for Huginn, other GPUs or model widths.
+
+`scripts/benchmark_raven_joint_tiles.py` measures real decode throughput with
+fresh matched LoopSpec/old-fusion/new-fusion servers in each paired round.
+The fusion order reverses on alternate rounds. Normal EOS, raw base-model
+prompts, full target loops, eight tree nodes/depth6/gate3 and K4/q2=16 remain
+fixed. It archives source/configuration and complete text/IDs. Both fusion
+arms enable the same optional CPU-only tile ledger, exported at request end;
+there are no timed diagnostic replays, synchronizations or GPU readbacks.
+The ledger validates graph call counts and real K/row iterations against
+existing core metrics and records how often the new tile policy is consumed.
+
+```bash
+.venv/bin/python scripts/benchmark_raven_joint_tiles.py \
+  --model models/Recurrent-OLMo-2-0425-train-recurrence-32 \
+  --root results/olmo_width_tiles_new --gpu 9 \
+  --context-length 2048 --cap 256 --rounds 2
+```
+
+Read `tile_comparison.json` for pooled and per-order gains plus unchanged
+cycle/core-work checks, and `summary.json` for primary output-qualified TPS
+and the actual width/tile ledger. Baseline-periodic outputs are retained but
+excluded from primary speed statistics. Full target output ID mismatches
+abort the throughput comparison instead of being averaged into a speedup.
+
+`results/olmo_width_tiles_gpu9_20261005_v1/` completes two reversed-order
+rounds on GPU9, with 24 complete outputs (eight per arm) and 712 primary
+decode tokens per arm. Every fusion output ID matches fresh LoopSpec,
+including EOS and the retained periodic prompt. Primary pooled results:
+
+| Arm | Primary tok/s | K4 cycles | Core model batches | Valid core row-iterations |
+|:---|---:|---:|---:|---:|
+| Matched LoopSpec | 99.54 | 804 | 3216 | 24888 |
+| Fusion, native tile policy | 106.19 | 658 | 2632 | 29360 |
+| Fusion, measured joint widths use M16 | 101.00 | 658 | 2632 | 29360 |
+
+There is **no demonstrated throughput improvement**. Native/new are
+103.96/94.59 tok/s in the first order, and 108.51/108.35 in the reversed
+order (-9.01% and -0.15% respectively). The pooled -4.88% result is retained,
+not discarded as an outlier; these two orders do not establish a stable
+tile-induced slowdown either. The tile table is not enabled in default
+presets. The primary width/tile ledger covers all 168 joint calls and 672
+joint core iterations over both rounds. Only 26 joint calls (15.48%) switch
+tiles, representing 104/2632 = 3.95% of total core model batches. It confirms
+the policy is consumed but does not cover enough execution to convert the
+isolated 3..6% K-graph gain into a comparable whole-decode gain. The changed
+batch fraction is **not** a GPU time fraction or a FLOP fraction.
+
+CPU regression: 2667 passed, 383 skipped, 32 subtests passed
+(`results/olmo_width_tiles_cpu_20261005_v1.xml`). Source integrity and full
+output parity are recorded in `complete.json`; per-order results, actual
+width ledgers and complete model text/IDs are preserved. GPU9 is released.
+
+### Raven-Llama-3.2: native recurrent model and matched evaluation
+
+`models/Raven-Llama-3.2` uses a **2048-wide, pre-norm Llama block**, not
+Huginn's 5280-wide sandwich block. It has 32 query / 8 KV heads, four
+prelude layers, six recurrent layers and four coda layers. At S=32 this
+means 200 logical attention/KV roles; the pipeline does not assume four
+physical recurrent layers. Checkpoint tensor names determine the layout,
+not the stale `block_class_name` metadata.
+
+The adapter retains Llama-3 scaled, half-rotation RoPE, GQA, materialized
+BF16 residuals before both norms, and the released SiLU rounding boundary.
+The checkpoint is a **base model without a chat template**. Tokenizer BOS
+128000 / EOS 128001 override transplanted Huginn special IDs in runtime
+configuration only; downloaded model files and weights remain unchanged.
+HF5 configuration/loading compatibility is local. The independent reference
+uses the downloaded model's original forward and cache, not serving blocks.
+
+```bash
+.venv/bin/python scripts/benchmark_raven_final_work.py \
+  --root results/raven_llama_new --model models/Raven-Llama-3.2 \
+  --gpu 8 --context-length 2048 --cap 256 --rounds 2
+```
+
+Use an idle GPU other than 6. This runs native SGLang scheduling, kernel-
+matched LoopSpec, fixed-tree fusion and experimental FINAL-yield budget
+capping. All arms use S32/K8/q2=16, BF16, the same capacity and numeric
+kernels, normal EOS and exactly the same raw completion inputs. Graphs,
+ordinary causal wide batches and the pipeline stay enabled. `--cap` is an
+output limit, whereas `--context-length` is the shared serving capacity;
+neither changes checkpoint RoPE or recurrence depth. The benchmark rejects
+a capacity too small for its input/output/speculative frontier. Large
+declared 131k attention scratch can exhaust a 24 GB GPU when many joint
+shapes are captured. Per-shape scratch now uses the actual joint batch
+width instead of replicating the maximum ordinary width for every shape.
+
+Every arm saves complete text/IDs, cycle counts, core batches and valid
+row-iterations. Source is archived and frozen across arms. Base-model answer
+errors or repeated few-shot continuations must be reported separately from
+output identity and throughput; these four prompts are not an accuracy
+benchmark. Independent checks are under
+`results/raven_llama_layers_bf16_gpu5_20261005/` (200-role, same-SDPA math
+isolation) and `results/raven_llama_hf_{arithmetic,mixed}_gpu5_20261005/`
+(original HF forward/cache, 64 output tokens per prompt).
+The full 256-token follow-up is in
+`results/raven_llama_hf_full256_gpu8_20261005/`: the original released-RNG
+reference matches all four serving outputs in full. The separate HF
+position-bank diagnostic differs on the pipeline prompt at zero-based output
+159, where its two logits tie at BF16 16.25. State-policy and kernel effects
+are not isolated there; do not claim bitwise HF equivalence for all states.
+The three serving paths themselves match all eight complete outputs. The
+source-verified review, including untruncated text and explicit exclusion of
+the repetitive pencil completion, is in
+`results/raven_llama_support_20261005_review/`.
+
+### Delayed FINAL-yield tree budget (experimental, default off)
+
+`LOOPSPEC_Q1_TREE_FINAL_YIELD_BUDGET=cap` optionally shrinks a tree only
+from **settled FINAL non-root input yield**, not its local q1 accepted
+length. The rolling window uses full-budget trees; periodic full-budget
+probes avoid permanent starvation, and EOS-censored cohorts are ignored.
+`LOOPSPEC_Q1_TREE_FINAL_YIELD_MIN` selects a captured minimum width (4 or
+6 in the benchmark). Target recurrence, final authorization and KV ownership
+remain unchanged, and the controller adds no GPU readback or forward.
+Both A/B arms capture the same width buckets.
+
+Corrected Huginn S32/K8, four official-chat prompts, normal EOS, two rounds
+(2308 decode tokens) showed why lower row work alone is insufficient:
+
+| Budget | Fixed tree tok/s | Capped tok/s | Row-iterations change | Cycle change |
+|---|---:|---:|---:|---:|
+| 8 to 4 | 24.49 | 23.25 | -9.48% | +7.51% |
+| 8 to 6 | 24.67 | 24.46 | -5.24% | +1.50% |
+
+All eight output ID sequences match the fresh LoopSpec control in each
+experiment. Both caps remain **off by default** because lost continuous
+FINAL commits increase the number of real core batches. Records/text are
+in `results/raven_final_work_gpu4_20261005_v2/` and
+`results/raven_final_work_min6_gpu4_20261005/`. Count joined rows once:
+`row_iterations = recurrent_rows + K * q1_tree_target_rows`, and joined
+model invocations once:
+`core_batches = ordinary_core_model_batches + K * q1_total_forward_passes - joint_core_model_batches_saved`.
+Valid row-iterations are not padded GEMM FLOPs: reducing rows inside the
+same M tile may leave matrix-instruction work unchanged. Judge cycle counts,
+actual batches, output quality and end-to-end decode time together.
+
+Keeping the full tree while raising only the repair-prewarm gain floor also
+has a limit. The matched Huginn follow-up
+`results/raven_repair_core_gain_gpu5_20261005/` found 0.0125/0.025/0.05 at
+24.74/24.75/24.59 tok/s. Valid core row-iterations fell from 143072 to
+140320/136176, but cycles rose from 1998 to 2004/2030 and empty cycles from
+232 to 238/266. Grouped extra FINAL tokens stayed 542/542/544; this loss is
+primarily additional submission waiting, not shorter local tree acceptance.
+These are controlled scheduling screens, not a new demonstrated speedup.
+The existing 0.025 runtime default remains unchanged; the prior best explicit
+0.0125 benchmark configuration is retained for comparisons.
+
+### Same-context q1 state reuse (experimental, default off)
+
+`LOOPSPEC_RAVEN_Q1_STATE_REUSE=off|store|reuse` tests reuse of real
+q1 hidden/injected and physical role KV, not only cached logits. Completed
+ordinary inputs and **all real tree inputs** are registered before off-path
+tree KV ownership is released. The request-local key includes the complete
+retained input history and absolute input identity; the shared request prompt
+is fixed. Reuse additionally requires the same q1 FINAL-prefix read bound,
+ready parent role prefixes and a fresh stage-zero destination. Existing
+progress is never rewound. The consumer retains its own parent mapping and
+runs the remaining recurrence and ordered FINAL normally.
+
+The cache uses read-only physical-slot leases and detached endpoint state;
+padding and graph scratch are never retained. `STATE_CAPACITY` (same prefix)
+bounds storage independently of the unchanged tree-node budget. `store`
+performs the same capture/lookup work but never promotes a consumer, and
+`STATE_CHECK=1` adds diagnostic GPU transfer checks, not speed measurements.
+The prototype requires greedy Raven parallel trees, ordinary causal/cache-only
+execution, and deterministic initial hidden. It **rejects fresh stochastic
+initialization** rather than silently changing the model's initializer.
+Explicit position-indexed initialization is a controlled diagnostic policy,
+not the released global-RNG HF path. Sibling-head retention may coexist;
+sibling-chain scheduling and private verifiers are not supported here.
+
+The source-frozen Huginn S32/K8/q2=16, tree8/depth6/gate2 follow-up used GPU5,
+four official-chat prompts, normal EOS, a 256-token cap, two rounds and a
+32-entry cache. It generated 1940 measured decode tokens (the first completion
+token is excluded). Kernel-matched LoopSpec / fusion off / capture-only /
+reuse measured **19.67 / 24.74 / 24.61 / 24.56 tok/s**. All fusion outputs
+match the fresh control. Fusion cycles, actual core batches and valid core
+row-iterations remained **1688 / 13520 / 118480** in all three arms.
+
+Of 3790 cold-input lookups, only two could directly reuse q1; both were later
+pruned without FINAL consumption. Another 28 matched histories had a changed
+FINAL-prefix read bound. The `avoided_core_row_iterations=16` counter is
+**gross local q1 steps skipped**, not net work saved: earlier speculative
+continuation erased that saving, and the A/B total did not decrease. Cache
+snapshots/leases add overhead, so this is not a new speed default. It does not
+prove larger same-context redundancy is absent in other workloads, but this
+screen does not support it as the dominant bottleneck. Prefer admission and
+continuation tied to the surviving FINAL path over simply enlarging caches.
+
+Full outputs, raw metrics, archived source and the CPU regression are in
+`results/raven_q1_state_reuse_gpu5_20261005_v4_early_tree/`. A separate single
+house-prompt diagnostic checked one real GPU state transfer and all ten role
+mappings, matched output IDs, and closed all leases. Its synchronization time
+is excluded from the four-arm throughput results. Output identity is not
+independent HF or answer accuracy: the arithmetic answers still contain errors.
+
 ### Raven fusion: ordinary fallback continuation
 
 Compatible greedy Raven **ordinary causal q1-tree** runs now default to

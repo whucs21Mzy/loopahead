@@ -11,6 +11,7 @@ import time
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from copy import copy
 from dataclasses import dataclass
+from types import SimpleNamespace
 from typing import Any
 
 import torch
@@ -376,6 +377,7 @@ class PendingQ1TreeVerification:
     native_tail_segments: tuple = ()  # Completed tail tasks; all cost is counted.
     frontier_cohort_id: int | None = None  # Read-only CPU proposal attribution.
     root_graft_receipt: dict | None = None  # Pre-verification fixed-budget repair.
+    q1_final_prefix_limit: int = 0  # Frozen at q1 launch, never a future KV read.
 
 
 class RecurrentRequest:
@@ -443,10 +445,52 @@ class RecurrentRequest:
         # Core completion and post completion are separate milestones. A
         # deferred post must never be mistaken for another unfinished core.
         self._joint_q1_post_pending = None
+        arena = getattr(runner.decode_cuda_graph_runner, 'q1_final_prefix', None)
+        self.q1_final_prefix_policy = None
+        if arena is not None and arena.captured:
+            from .q1_final_prefix import Q1FinalPrefixPolicy
+            self.q1_final_prefix_policy = Q1FinalPrefixPolicy(self.prompt_ids,
+                mode=arena.mode, q1_stage=self.endpoint_stages[0], final_stage=self.stages - 1)
+            self._q1_final_lanes = {}
 
-    def recurrent_cycle(self, start_stages, tokens, branches, parents, slots, steps):
+    def publish_q1_final_prefix(self, lane, token):
+        policy = self.q1_final_prefix_policy
+        if policy is None:
+            return
+        cursor = self.branch_manager.peek_cursor('post', self.stages - 1, lane.branch)
+        if cursor is None:
+            raise RuntimeError('committed FINAL coda cursor missing')
+        start, end = policy.commit(lane, token, cursor_length=cursor.seq_len,
+            pending_parent=cursor.pending_parent_req_pool_idx, stage=self.stages - 1)
+        graph = self.runner.decode_cuda_graph_runner
+        # Enqueue before pruning can detach/recycle the source request row.
+        # Previously published slots are immutable; only new positions append.
+        graph.q1_final_prefix.final_slots[start:end].copy_(
+            self.runner.req_to_token_pool.req_to_token[cursor.req_pool_idx, start:end])
+
+    def recurrent_cycle(self, start_stages, tokens, branches, parents, slots, steps, *, post_rows=None, prepared_rows=()):
         """Execute the same K ordinary core roles, optionally in one graph."""
         graph = self.runner.decode_cuda_graph_runner
+        stable = getattr(graph, 'raven_stable_wavefront', None)
+        if post_rows is not None and stable is not None and stable.enabled:
+            self.stable_wavefront_attempts = getattr(self, 'stable_wavefront_attempts', 0) + 1
+            if stable.supports(self, start_stages, post_rows, steps, prepared_rows=prepared_rows):
+                batch = stable.execute(self, start_stages, tokens, branches, parents, slots, post_rows)
+                self.ordinary_core_graph_launches += 1
+                self.ordinary_core_model_batches = getattr(self, 'ordinary_core_model_batches', 0) + steps
+                self.ordinary_core_fused_cycles += 1
+                return batch
+            self.stable_wavefront_fallbacks = getattr(self, 'stable_wavefront_fallbacks', 0) + 1
+            if getattr(self, '_joint_q1_pending', None) is not None or getattr(self, '_joint_q1_post_pending', None) is not None:
+                reason = 'joint_tree'
+            elif (len(tokens), len(post_rows)) not in stable.shapes:
+                reason = 'width'
+            elif any(stage == 0 and row not in prepared_rows for row, stage in enumerate(start_stages)):
+                reason = 'birth'
+            else:
+                reason = 'dependency'
+            key = 'stable_wavefront_fallback_' + reason
+            setattr(self, key, getattr(self, key, 0) + 1)
         pending = getattr(self, '_joint_q1_pending', None)
         joint_k = getattr(getattr(graph, 'raven_joint_core', None), 'cycle', None)
         if (pending is not None and joint_k is not None
@@ -488,6 +532,8 @@ class RecurrentRequest:
         """
         if getattr(self, '_joint_q1_post_pending', None) is not None:
             raise RuntimeError('unconsumed joint q1 post crossed a decode cycle')
+        if getattr(self, '_stable_post_pending', None) is not None:
+            raise RuntimeError('unconsumed stable post crossed a decode cycle')
         self.batches.begin_cycle()
 
     def retain_branches(self, lanes: Iterable[PipelineLane]) -> None:
@@ -608,6 +654,10 @@ class RecurrentRequest:
         allocated_slots = allocator.size - allocator.available_size()
         if graph_runner is not None:
             graph_runner.begin_recurrent_request(allocated_slots)
+        if getattr(self, 'q1_final_prefix_policy', None) is not None:
+            final_cursor = post_cursors[self.stages - 1]
+            graph_runner.q1_final_prefix.final_slots[:len(processed_ids)].copy_(
+                self.runner.req_to_token_pool.req_to_token[final_cursor.req_pool_idx, :len(processed_ids)])
 
         return final_output.next_token_logits[-1:]
 
@@ -831,7 +881,8 @@ class RecurrentRequest:
                 ).indices.to(torch.int32)
                 pending.topk_host.copy_(topk_gpu, non_blocking=True)
             pending.compact_host.copy_(compact_gpu, non_blocking=True)
-            if getattr(self, 'q1_sibling_cache', None) is not None:
+            if (getattr(self, 'q1_sibling_cache', None) is not None
+                    or getattr(self, 'q1_state_reuse', None) is not None):
                 # topk()[0] need not use argmax's tie-breaking. Reuse the same
                 # greedy choice as an ordinary q1, independent of update top-k.
                 predictions = pending.q1_logits[:pending.tree.node_count].argmax(-1).to(torch.int32)
@@ -1166,6 +1217,10 @@ class RecurrentRequest:
         """
         graph = self.runner.decode_cuda_graph_runner
         count = graph.q1_tree_graph_width(tree.node_count)
+        policy = self.q1_final_prefix_policy
+        final_prefix_limit = (policy.plan(lane, stage=self.endpoint_stages[0],
+            input_position=self.prefill_len + lane.index, kind='tree', rows=tree.node_count)
+            if policy is not None else 0)
         joint = getattr(graph, 'raven_joint_core', None)
         normal_width = getattr(self, '_joint_q1_normal_width', 0)
         # This one-shot offer belongs to the main tree, not a dependent bonus
@@ -1287,6 +1342,7 @@ class RecurrentRequest:
                         role, stage, count, ids, positions, mask,
                         cursor.req_pool_idx, prefix, cache_locs,
                         hidden, injected,
+                        q1_final_prefix_limits=(final_prefix_limit if role == 'post' else None),
                     )
                     if role == "post":
                         q1_logits = output
@@ -1339,6 +1395,7 @@ class RecurrentRequest:
             ),
             reference_injected=injected,
             raven_parallel_roles=tuple(records),
+            q1_final_prefix_limit=final_prefix_limit,
         )
         if defer_core:
             if self._joint_q1_pending is not None:
@@ -1638,6 +1695,15 @@ class RecurrentRequest:
                         repair_tail=(sibling_cache.chain and
                             context != tuple(root.context) + tuple(path.tokens[1:index - root.index + 1]))))
                 sibling_cache.end_span(snapshot_total)
+            state_reuse = getattr(self, 'q1_state_reuse', None)
+            if state_reuse is not None:
+                actual_root = SimpleNamespace(index=pending.future_root_lane.index,
+                    context=pending.future_root_context)
+                state_reuse.capture_tree(actual_root, tree,
+                    hidden, pending.reference_injected, pending.raven_parallel_roles,
+                    future_topk, pending.sibling_predictions.tolist(),
+                    position=prefix, cycle=getattr(pending, 'sibling_cycle', 0),
+                    read_bound=pending.q1_final_prefix_limit)
             bulk_materialize = getattr(self, 'q1_bulk_materialize', False)
             if bulk_materialize:
                 from .q1_materialize import materialize_role_paths
@@ -5997,7 +6063,8 @@ class RecurrentRequest:
                 pending.q1_logits = graph.execute_raven_q1_role(role, stage,
                     pending.graph_width, pending.keepalive[0], positions, mask,
                     cursor.req_pool_idx, prefix, cache_locs, pending.hidden,
-                    pending.reference_injected)
+                    pending.reference_injected,
+                    q1_final_prefix_limits=getattr(pending, 'q1_final_prefix_limit', 0))
             pending.model_done.record(graph.q1_tree_stream)
         pending.keepalive += (ready,)
 
@@ -6024,6 +6091,12 @@ class RecurrentRequest:
         """
         selected_state_slots = [state_slots[row] for row in rows]
         self.ordinary_post_calls = getattr(self, 'ordinary_post_calls', 0) + 1
+        receipt = getattr(self, '_stable_post_pending', None)
+        if receipt is not None:
+            output = receipt.consume(rows, endpoint_stages, branch_ids, parent_branch_ids, state_slots)
+            self._stable_post_pending = None
+            self.stable_wavefront_consumed_posts = getattr(self, 'stable_wavefront_consumed_posts', 0) + 1
+            return output
         if not self.has_post_attention:
             self._flush_joint_q1_post()
             return self._direct_state_role("post", forward_batch, len(rows),
@@ -6037,6 +6110,13 @@ class RecurrentRequest:
         else:
             cursors = self.branch_manager.get_or_create_cursors("post", endpoint_stages, branch_ids, parent_branch_ids)
             views = None
+        policy = getattr(self, 'q1_final_prefix_policy', None)
+        if policy is not None:
+            upload_views = cursors if views is None else views
+            self._q1_final_post_limits = [policy.plan(self._q1_final_lanes[branch],
+                stage=stage, input_position=view.seq_len)
+                for branch, stage, view in zip(branch_ids, endpoint_stages, upload_views, strict=True)]
+            self._q1_final_post_stages = tuple(endpoint_stages)
         pending = getattr(self, '_joint_q1_post_pending', None)
         if pending is not None:
             merged = self.runner.decode_cuda_graph_runner.raven_joint_post
@@ -6054,5 +6134,8 @@ class RecurrentRequest:
             self._flush_joint_q1_post(pending)
         # In this decode path logits come from hidden states, not token IDs.
         # Attention uses the cursor positions and KV mapping prepared above.
+        if policy is not None:
+            self.runner.decode_cuda_graph_runner.q1_final_prefix.stage(
+                self, ('ordinary', len(rows)), self._q1_final_post_limits)
         return self._decode(cursors, [0] * len(rows), "post", state_input_slots=selected_state_slots,
                             upload_cursors=views)[0]

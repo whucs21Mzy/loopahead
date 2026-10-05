@@ -111,6 +111,8 @@ def two_source_adapter(hidden, injected, weight, bias=None, *, block_rows=16):
     if block_rows not in (16, 32):
         raise ValueError('two-source adapter M tile must be 16 or 32')
     result = torch.empty((m, n), dtype=hidden.dtype, device=hidden.device)
+    from .invariant_gemm import record_projection_launch
+    record_projection_launch('two_source_adapter', m, 2*h, n, block_rows)
     sms = get_device_core_count()
     grid = (min(sms, triton.cdiv(m, block_rows) * triton.cdiv(n, 128)),)
     _two_source_kernel[grid](hidden, injected, weight, result,
@@ -156,7 +158,7 @@ def try_two_source_adapter(adapter, hidden, injected, *, checked_shapes=None):
     policy = os.environ.get('LOOPSPEC_RAVEN_SMALL_GEMM_TILE', '16')
     if policy not in ('16', 'adaptive32'):
         return None
-    tile = 32 if policy == 'adaptive32' and 16 < hidden.shape[0] <= 32 else 16
+    tile = invariant_gemm.projection_tile(hidden.shape[0], policy)
     output = two_source_adapter(hidden, injected, adapter.weight, adapter.bias, block_rows=tile)
     key = (hidden.shape[0], hidden.shape[1], tile)
     if checked_shapes is not None and key not in checked_shapes and not torch.cuda.is_current_stream_capturing():

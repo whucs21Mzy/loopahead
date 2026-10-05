@@ -144,7 +144,7 @@ def test_standalone_fallback_records_model_done_only_after_post_submission():
     calls = []
     graph = request.runner.decode_cuda_graph_runner
     graph.q1_tree_stream = NS(wait_event=Mock(side_effect=lambda event: calls.append('wait')))
-    graph.execute_raven_q1_role = Mock(side_effect=lambda *args: calls.append('post') or 'tree_logits')
+    graph.execute_raven_q1_role = Mock(side_effect=lambda *args, **kwargs: calls.append('post') or 'tree_logits')
     ready = NS(record=Mock(side_effect=lambda stream: calls.append('core_ready')))
     pending.model_done.record.side_effect = lambda stream: calls.append('model_done')
     pending.raven_parallel_roles = [('post', 7, NS(req_pool_idx=11), 25, ())]
@@ -154,4 +154,5 @@ def test_standalone_fallback_records_model_done_only_after_post_submission():
          patch('torch.cuda.stream', return_value=nullcontext()):
         request._queue_standalone_joint_q1_post(pending)
     assert calls == ['core_ready', 'wait', 'post', 'model_done']
+    assert graph.execute_raven_q1_role.call_args.kwargs == {'q1_final_prefix_limits': 0}
     assert pending.q1_logits == 'tree_logits'

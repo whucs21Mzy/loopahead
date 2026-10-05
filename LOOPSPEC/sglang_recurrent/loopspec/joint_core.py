@@ -5,7 +5,9 @@ tree ownership stay separate. Tree queries read prefix + ancestors, never
 siblings or the other half of the batch. No stage is skipped or committed.
 """
 from copy import copy
+from contextlib import nullcontext
 from dataclasses import dataclass, replace
+import logging
 import os
 import math
 from types import SimpleNamespace
@@ -21,9 +23,25 @@ from sglang.srt.model_executor.runner_backend.full_cuda_graph_backend import Ful
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
 from ..modeling.contracts import RecurrentState
+from ..modeling.invariant_gemm import projection_tile, projection_tile_override
 from .graph_ops import allocate_decode_slots, copy_state_rows, update_causal_request_mapping
 from .metadata import DecodeStagingSlot, MetadataRow, payload_size, payload_views
 from .raven_private_decode import private_triton_backend
+
+logger = logging.getLogger(__name__)
+
+
+def parse_m16_widths(value):
+    """Explicit, measured physical widths; unseen shapes keep native policy."""
+    if not value.strip():
+        return frozenset()
+    try:
+        widths = tuple(int(part) for part in value.split(','))
+    except ValueError as error:
+        raise ValueError('joint M16 widths must be comma-separated integers') from error
+    if len(set(widths)) != len(widths) or any(not 1 <= width <= 64 for width in widths):
+        raise ValueError('joint M16 widths must be distinct values in 1..64')
+    return frozenset(widths)
 
 
 def validate_joint_rows(ordinary, tree_cursor, prefix, slots):
@@ -42,21 +60,24 @@ def validate_joint_rows(ordinary, tree_cursor, prefix, slots):
 @triton.jit
 def _fill_tree_indices(mapping, tree_request, prefix_ptr, slots, ancestors, sums,
                        indptr, indices, NORMAL: tl.constexpr, WIDTH: tl.constexpr,
-                       STRIDE: tl.constexpr, TILE: tl.constexpr):
+                       STRIDE: tl.constexpr, TILE: tl.constexpr, GROUP_LENGTHS=None):
     row = tl.program_id(0)
-    prefix = tl.load(prefix_ptr)
-    req = tl.load(tree_request)
-    start = tl.load(indptr + NORMAL + row)
-    count = tl.load(sums + row + 1) - tl.load(sums + row)
-    offsets = tl.arange(0, 256)
-    for tile in range(tl.cdiv(prefix, 256)):
-        pos = tile * 256 + offsets
-        val = tl.load(mapping + req * STRIDE + pos, mask=pos < prefix, other=0)
-        tl.store(indices + start + pos, val, mask=pos < prefix)
-    offsets = tl.arange(0, TILE)
-    node = tl.load(ancestors + row * WIDTH + offsets, mask=offsets < count, other=0)
-    val = tl.load(slots + node, mask=offsets < count, other=0)
-    tl.store(indices + start + prefix + offsets, val, mask=offsets < count)
+    length = 1 if GROUP_LENGTHS is None else tl.load(GROUP_LENGTHS + NORMAL + row)
+    if length > 0:
+        terminal = row + length - 1
+        prefix = tl.load(prefix_ptr)
+        req = tl.load(tree_request)
+        start = tl.load(indptr + NORMAL + row)
+        count = tl.load(sums + terminal + 1) - tl.load(sums + terminal)
+        offsets = tl.arange(0, 256)
+        for tile in range(tl.cdiv(prefix, 256)):
+            pos = tile * 256 + offsets
+            val = tl.load(mapping + req * STRIDE + pos, mask=pos < prefix, other=0)
+            tl.store(indices + start + pos, val, mask=pos < prefix)
+        offsets = tl.arange(0, TILE)
+        node = tl.load(ancestors + terminal * WIDTH + offsets, mask=offsets < count, other=0)
+        val = tl.load(slots + node, mask=offsets < count, other=0)
+        tl.store(indices + start + prefix + offsets, val, mask=offsets < count)
 
 
 @dataclass
@@ -75,6 +96,7 @@ class JointCoreShape:
     batch: object
     attn: object
     key: object = None
+    group_attn: object = None
 
 
 class RavenJointCoreGraphs:
@@ -99,6 +121,17 @@ class RavenJointCoreGraphs:
         self.mode = os.environ.get(namespace + 'CORE', 'off')
         if self.mode not in ('off', 'joined', 'split'):
             raise ValueError('joint q1 core must be off/joined/split')
+        self.m16_widths = parse_m16_widths(os.environ.get(namespace + 'M16_WIDTHS', ''))
+        self.tile_ledger = os.environ.get(namespace + 'TILE_LEDGER', '0') == '1'
+        self.native_tile_policy = os.environ.get('LOOPSPEC_RAVEN_SMALL_GEMM_TILE', '16')
+        if self.m16_widths:
+            from ..modeling import invariant_gemm
+            if self.family != 'raven' or self.mode != 'joined' or not invariant_gemm._installed:
+                raise ValueError('joint M16 widths require Raven joined canonical small GEMM')
+            if os.environ.get('LOOPSPEC_RAVEN_JOINT_COST_DIR'):
+                raise ValueError('fixed tile diagnostics require production M16 widths disabled')
+            logger.warning('Raven joint core M16 physical widths=%s; other graphs retain native tile policy',
+                           sorted(self.m16_widths))
         self.backend = FullCudaGraphBackend(graph)
         self.shapes = {}
         self.check = os.environ.get(namespace + 'CHECK', '0') == '1'
@@ -139,16 +172,15 @@ class RavenJointCoreGraphs:
             out_cache_loc=cache, seq_lens_sum=width, spec_algorithm=SpeculativeAlgorithm.NONE,
             capture_hidden_mode=CaptureHiddenMode.NULL)
         batch.recurrent_role = 'recurrent'
-        attn = private_triton_backend(graph.attn_backend)
-        # Source scratch covers the maximum ordinary width; joint width <=64.
-        if attn.cuda_graph_num_kv_splits.numel() < width:
-            attn.init_cuda_graph_state(width, width)
+        attn = private_triton_backend(graph.attn_backend, max_rows=width)
         injected = torch.zeros_like(hidden) if graph.recurrent_injected_bank is not None else None
         shape = JointCoreShape(normal, tree, payload, cache, hidden, injected,
             torch.zeros_like(hidden[:tree]), None if injected is None else torch.zeros_like(hidden[:tree]),
             torch.zeros((tree, tree), dtype=torch.int32, device=device),
             torch.arange(tree + 1, dtype=torch.int32, device=device),
             torch.zeros(1, dtype=torch.int32, device=device), batch, attn)
+        from .causal_group_attention import configure_joint_group_attention
+        shape.group_attn = configure_joint_group_attention(graph, width)
         # Capture both controls in every arm; same initialization and graph pool.
         for mode in ('joined', 'split'):
             key = ShapeKey(size=width, variant_label=f'joint_q1_{normal}_{tree}_{mode}')
@@ -160,9 +192,11 @@ class RavenJointCoreGraphs:
                 shape.key = key
         self.shapes[(normal, tree)] = shape
 
-    def _run(self, shape, mode, *, gather=True, scatter=True):
+    def _run(self, shape, mode, *, gather=True, scatter=True, model_forward=None):
         graph, n, t = self.graph, shape.normal, shape.tree
-        batch, attn = shape.batch, shape.attn
+        batch = shape.batch
+        group_attn = getattr(shape, 'group_attn', None)
+        attn = group_attn if mode == 'joined' and group_attn is not None else shape.attn
         values, _ = payload_views(shape.payload, n + t)
         slots = values[MetadataRow.STATE_INPUT]
         if gather:
@@ -179,11 +213,21 @@ class RavenJointCoreGraphs:
         update_causal_request_mapping(graph.model_runner.req_to_token_pool.req_to_token,
             values[MetadataRow.REQUEST, :n], values[MetadataRow.PARENT_REQUEST, :n],
             values[MetadataRow.MAPPING_COPY_LENGTH, :n], batch.positions[:n], shape.cache[:n])
+        if attn is group_attn:
+            batch.loopspec_group_parents = values[MetadataRow.PARENT_REQUEST]
+            batch.loopspec_group_copies = values[MetadataRow.MAPPING_COPY_LENGTH]
+            batch.loopspec_group_pack_rows = n
         attn.init_forward_metadata_out_graph(batch)
+        grouped = getattr(attn, 'loopspec_group_attention', None)
         _fill_tree_indices[(t,)](attn.req_to_token, batch.req_pool_indices[n:], shape.prefix,
-            shape.cache[n:], shape.ancestors, shape.sums, attn.kv_indptr, attn.cuda_graph_kv_indices,
-            n, t, attn.req_to_token.stride(0), triton.next_power_of_2(t))
-        self._forward_model(shape, mode)
+            shape.cache[n:], shape.ancestors, shape.sums,
+            attn.kv_indptr if grouped is None else grouped.indptr, attn.cuda_graph_kv_indices,
+            n, t, attn.req_to_token.stride(0), triton.next_power_of_2(t),
+            None if grouped is None else grouped.lengths)
+        if model_forward is None:
+            self._forward_model(shape, mode)
+        else:
+            model_forward(shape, mode)
         if scatter:
             copy_state_rows(shape.hidden, graph.recurrent_hidden_bank,
                             values[MetadataRow.STATE_OUTPUT], gather=False)
@@ -197,10 +241,17 @@ class RavenJointCoreGraphs:
         diagnostic captures; this does not skip a layer or core iteration.
         """
         graph, n, t = self.graph, shape.normal, shape.tree
-        batch, attn = shape.batch, shape.attn
+        batch = shape.batch
+        group_attn = getattr(shape, 'group_attn', None)
+        attn = group_attn if mode == 'joined' and group_attn is not None else shape.attn
         metadata = attn.forward_metadata
         intervals = ((0, n + t),) if mode == 'joined' else ((0, n), (n, n + t))
-        with forward_context(ForwardContext(attn_backend=attn)):
+        # This executes during capture, not graph replay. Both single-step
+        # and K graphs use the exact N+T physical model width. Split controls,
+        # standalone ordinary/tree graphs and unmeasured widths stay native.
+        tile_context = (projection_tile_override(16)
+                        if mode == 'joined' and n+t in getattr(self, 'm16_widths', ()) else nullcontext())
+        with tile_context, forward_context(ForwardContext(attn_backend=attn)):
             for begin, end in intervals:
                 part = copy(batch)
                 part.batch_size = end - begin
@@ -219,6 +270,20 @@ class RavenJointCoreGraphs:
         attn.forward_metadata = metadata
         return RecurrentState(shape.hidden, batch.positions, shape.injected)
 
+    def record_tile_work(self, request, normal, tree, steps):
+        """Optional CPU-only counters; no diagnostic forward or GPU readback."""
+        if not getattr(self, 'tile_ledger', False) or self.mode != 'joined':
+            return
+        width = normal+tree
+        tile = 16 if width in self.m16_widths else projection_tile(width, self.native_tile_policy)
+        if not hasattr(request, 'joint_core_tile_width_counts'):
+            request.joint_core_tile_width_counts = {}
+        key = f'{normal}+{tree}:M{tile}'
+        counts = request.joint_core_tile_width_counts.setdefault(key, [0,0,0])
+        counts[0] += 1
+        counts[1] += steps
+        counts[2] += steps*width
+
     def execute(self, request, pending, cursors, views, tokens, slots):
         graph, n, t = self.graph, len(tokens), pending.graph_width
         shape = self.shapes[(n, t)]
@@ -234,6 +299,9 @@ class RavenJointCoreGraphs:
         depths = (*pending.tree.depths, *((0,) * (t - pending.tree.node_count)))
         tree_views = [SimpleNamespace(req_pool_idx=tree_cursor.req_pool_idx,
             seq_len=prefix + depth, pending_parent_req_pool_idx=None) for depth in depths]
+        if getattr(shape, 'group_attn', None) is not None:
+            from .causal_group_attention import joint_tree_views
+            tree_views = joint_tree_views(pending.tree, n, t, tree_cursor.req_pool_idx, prefix)
         staging = request.batches._acquire(('joint_core', n, t), lambda: DecodeStagingSlot(n + t))
         staging.stage([*views, *tree_views], [*tokens, *pending.joint_ids], shape.payload,
                       [*slots, *([-1] * t)], [*slots, *([-1] * t)])
@@ -275,6 +343,7 @@ class RavenJointCoreGraphs:
             cursor.seq_len += 1
             cursor.pending_parent_req_pool_idx = None
         pending.joint_core_steps += 1
+        self.record_tile_work(request, n, t, 1)
         return shape.batch
 
     def _compare(self, request, shape, slots, reserved, tree_reserved):

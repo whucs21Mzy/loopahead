@@ -21,7 +21,7 @@ from sglang.srt.models.utils import WeightsMapper
 from sglang.srt.utils import add_prefix
 
 from .components import PostExecutor, PreExecutor
-from .raven_ops import HuginnRotaryEmbedding
+from .raven_ops import HuginnRotaryEmbedding, OlmoRotaryEmbedding
 
 
 _RAVEN_ROOT_MAPPER = WeightsMapper(
@@ -63,13 +63,79 @@ _RAVEN_COMPONENT_MAPPERS = {
 
 
 class MaterializedLlamaDecoderLayer(LlamaDecoderLayer):
-    """Native Llama layer with its deferred residual materialized."""
+    """Raven-Llama pre-norm math with native SGLang GQA attention/KV.
+
+    The released block materializes each residual before its next RMSNorm,
+    and rounds the normalized activation before multiplying by the weight.
+    Native Llama's deferred/fused residual path changes both boundaries.
+    """
+
+    def __init__(self, config, **kwargs):
+        super().__init__(config=config, **kwargs)
+        for name in ("input_layernorm", "post_attention_layernorm"):
+            norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps,
+                           cast_x_before_out_mul=True)
+            if os.environ.get('LOOPSPEC_RAVEN_FUSED_RMS', '0') == '1':
+                from .raven_norm import install_raven_rmsnorm
+                install_raven_rmsnorm(norm)
+            setattr(self, name, norm)
+        self.mlp.act_fn._forward_method = self.mlp.act_fn.forward_native
 
     def forward(self, positions, hidden_states, forward_batch):
-        hidden_states, residual = super().forward(
-            positions, hidden_states, forward_batch, residual=None
-        )
-        return hidden_states + residual
+        out = self.self_attn(positions=positions,
+                             hidden_states=self.input_layernorm(hidden_states),
+                             forward_batch=forward_batch)
+        hidden_states = hidden_states + out
+        return hidden_states + self.mlp(self.post_attention_layernorm(hidden_states))
+
+
+class MaterializedOlmoDecoderLayer(Olmo2DecoderLayer):
+    """Retrofitted OLMo post-norm blocks with released narrow-dtype boundaries.
+
+    Q/K RMSNorm spans the entire projected vector, not each head. Native
+    Olmo2 already gathers TP partitions before those norms and has the correct
+    post-norm residual order; retain its attention, RoPE and KV implementation.
+    The released Raven norms cast BEFORE multiplying the trained weights,
+    and its MLP materializes SiLU before multiplying by the up projection.
+    """
+
+    def __init__(self, config, **kwargs):
+        super().__init__(config=config, **kwargs)
+        for name in ("post_attention_layernorm", "post_feedforward_layernorm"):
+            norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps,
+                           cast_x_before_out_mul=True)
+            if os.environ.get('LOOPSPEC_RAVEN_FUSED_RMS', '0') == '1':
+                from .raven_norm import install_raven_rmsnorm
+                install_raven_rmsnorm(norm)
+            setattr(self, name, norm)
+        attention = self.self_attn
+        # These trained weights cover all heads, including full TP dimensions.
+        attention.q_norm = RMSNorm(config.num_attention_heads * config.head_dim,
+                                  eps=config.rms_norm_eps, cast_x_before_out_mul=True)
+        attention.k_norm = RMSNorm(config.num_key_value_heads * config.head_dim,
+                                  eps=config.rms_norm_eps, cast_x_before_out_mul=True)
+        if os.environ.get('LOOPSPEC_RAVEN_FUSED_RMS', '0') == '1':
+            from .raven_norm import install_raven_rmsnorm
+            for norm in (attention.q_norm, attention.k_norm):
+                # Olmo2's original entry point uses native arithmetic even
+                # without deterministic serving. Preserve that fallback;
+                # do not implicitly opt into a different CUDA norm kernel.
+                norm._forward_method = norm.forward_native
+                install_raven_rmsnorm(norm)
+            if (attention.tp_size == 1
+                    and os.environ.get('LOOPSPEC_OLMO_QK_NORM_DISPATCH', '1') == '1'):
+                # Native Olmo2's TP1/non-alt-stream branch calls
+                # forward_native directly, bypassing the installed dispatch.
+                # Use the two existing norm modules, retaining trained full-
+                # vector norms, parameter identity and native fallback. No
+                # Q/K arithmetic is moved across the rotary/cast boundaries.
+                attention._apply_qk_norm = lambda q, k: (
+                    attention.q_norm(q), attention.k_norm(k))
+        attention.rotary_emb = OlmoRotaryEmbedding(
+            config.head_dim, config.max_position_embeddings, config.rope_theta)
+        from .olmo_qk_rope import install_olmo_qk_norm_rope
+        install_olmo_qk_norm_rope(attention)
+        self.mlp.act_fn._forward_method = self.mlp.act_fn.forward_native
 
 
 class RavenSandwichDecoderLayer(LlamaDecoderLayer):
@@ -168,6 +234,13 @@ def _raven_decoder_config(config, block_layout):
             raise ValueError("Huginn SandwichBlock requires its released unscaled adjacent-pair RoPE")
         native.rope_is_neox_style = False
     if block_layout == "olmo_post":
+        if config.qk_bias or config.injection_type != "linear":
+            raise ValueError("unsupported OLMo-layout Raven Q/K bias or injection configuration")
+        if config.hidden_size != config.num_attention_heads * config.head_dim:
+            raise ValueError("OLMo-layout Raven requires hidden_size == Q heads * head_dim")
+        # The released OLMo attention projections are bias-free; config.bias
+        # describes the recurrent adapter, not the QKV/output projections.
+        native.attention_bias = False
         rope_parameters = dict(
             getattr(config, "rope_parameters", None) or {}
         )
@@ -180,6 +253,8 @@ def _raven_decoder_config(config, block_layout):
             raise ValueError("OLMo-layout Raven config requires a RoPE base")
         rope_parameters.setdefault("rope_theta", float(rope_theta))
         rope_parameters.setdefault("rope_type", "default")
+        if rope_parameters['rope_type'] != 'default' or rope_parameters.get('factor', 1) != 1:
+            raise ValueError("OLMo-layout Raven requires released unscaled FP32 half-pair RoPE")
         native.rope_parameters = rope_parameters
         native.rope_scaling = dict(
             getattr(config, "rope_scaling", None) or rope_parameters
@@ -192,7 +267,7 @@ def build_raven(config, block_layout, quant_config, prefix):
     native = _raven_decoder_config(config, block_layout)
     block_class = {"raven_pre": MaterializedLlamaDecoderLayer,
                    "raven_sandwich": RavenSandwichDecoderLayer,
-                   "olmo_post": Olmo2DecoderLayer}[block_layout]
+                   "olmo_post": MaterializedOlmoDecoderLayer}[block_layout]
 
     def blocks(count, name, layer_offset=0):
         return nn.ModuleList(
@@ -245,9 +320,10 @@ def build_raven(config, block_layout, quant_config, prefix):
         "post",
         config.n_layers_in_prelude + config.n_layers_in_recurrent_block,
     )
+    released_norm = block_layout in ('raven_sandwich', 'raven_pre', 'olmo_post')
     final_norm = RMSNorm(config.hidden_size, eps=config.norm_eps,
-                         cast_x_before_out_mul=block_layout == "raven_sandwich")
-    if block_layout == 'raven_sandwich' and os.environ.get('LOOPSPEC_RAVEN_FUSED_RMS', '0') == '1':
+                         cast_x_before_out_mul=released_norm)
+    if released_norm and os.environ.get('LOOPSPEC_RAVEN_FUSED_RMS', '0') == '1':
         from .raven_norm import install_raven_rmsnorm
         install_raven_rmsnorm(final_norm)
     lm_head = ParallelLMHead(

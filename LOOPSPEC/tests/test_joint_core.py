@@ -83,7 +83,7 @@ def test_joint_runtime_advances_exact_core_count_before_post(steps):
         task.joint_core_steps += 1
         return 'batch'
     graph = NS(raven_joint_core=NS(execute=execute), q1_tree_stream=NS(wait_event=lambda event: None),
-        execute_raven_q1_role=lambda *args: forwards.append(args) or 'logits')
+        execute_raven_q1_role=lambda *args, **kwargs: forwards.append((args, kwargs)) or 'logits')
     request.runner = NS(decode_cuda_graph_runner=graph, device='cpu')
     with patch('torch.cuda.Event', return_value=NS(record=lambda stream: None)), \
          patch('torch.cuda.current_stream', return_value=object()), \
@@ -93,6 +93,7 @@ def test_joint_runtime_advances_exact_core_count_before_post(steps):
             assert len(forwards) == int(step == steps - 1)
             assert pending.joint_core_steps == step + 1
     assert records == list(range(steps, 2 * steps))
+    assert forwards[0][1] == {'q1_final_prefix_limits': 0}
     assert request._joint_q1_pending is None and pending.q1_logits == 'logits'
     assert request.joint_core_batches == steps
     assert request.joint_core_normal_rows == steps and request.joint_core_tree_rows == steps * 4

@@ -41,6 +41,7 @@ class PrefetchedQ1Node:
     coverage_cohort: tuple[int, int] | None = None
     coverage_root: bool | None = None
     native_tail: bool = False  # Real own-context q1, not an automaton guess.
+    q1_read_bound: int | None = None  # Actual producer's FINAL-prefix read bound.
 
 
 @dataclass(frozen=True)
@@ -245,6 +246,7 @@ def _reuse_raven_q2_siblings(executor, following, parents, next_branch, limit):
         return next_branch
     reserve = min(8, executor.schedule.max_rows // 4)
     cache = getattr(executor, '_q1_sibling_cache', None)
+    state_reuse = getattr(executor, '_q1_state_reuse', None)
     suffix = bool(getattr(cache, 'suffix', False) or getattr(cache, 'chain', False))
     promoted = set()
     # Newly born descendants may also have been verified by the same tree.
@@ -253,7 +255,7 @@ def _reuse_raven_q2_siblings(executor, following, parents, next_branch, limit):
     for lane in following:
         if (lane.stage != 0 or lane.state is not None or lane.prefetched_q1 is not None
                 or lane.pending_q1_tree_max_accept
-                or (lane.origin_stage != executor.schedule.second_stage
+                or (state_reuse is None and lane.origin_stage != executor.schedule.second_stage
                     and not (suffix and lane.parent_branch in promoted
                              and lane.origin_stage == executor.schedule.proposal_stage))
                 or len(following) + reserve + 1 >= executor.schedule.max_rows
@@ -264,6 +266,8 @@ def _reuse_raven_q2_siblings(executor, following, parents, next_branch, limit):
             continue
         lane.stage = executor.schedule.proposal_stage + 1
         lane.state, lane.first_token, lane.q1_topk = cached.state, cached.prediction, cached.q1_topk
+        lane.pending_q1_tree_max_accept = 0
+        lane.q1_tail_bridge_plan = None
         promoted.add(lane.branch)
         extend = getattr(executor, 'extend_q1_tree_overlay', None)
         if callable(extend):

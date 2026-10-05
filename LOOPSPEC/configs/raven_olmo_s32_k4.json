@@ -1,0 +1,25 @@
+{
+  "name": "olmo_s32_k4_tree8_native_prefix_v1",
+  "extends": "raven_huginn_best.json",
+  "supported_block_layout": "olmo_post",
+  "scope": "Fastest bounded OLMo cap256/normal-EOS configuration on GPU9. Not a universal optimum or a full accuracy benchmark; shared Huginn defaults remain unchanged. Full S32 target, q2=16, ordinary causal multi-input continuation and joined core/K/post graphs are retained.",
+  "evidence": [
+    "results/olmo_core_efficiency_gpu9_20261005_v6_prefix/manifest.json",
+    "results/olmo_core_efficiency_gpu9_20261005_v4_fused/manifest.json",
+    "results/olmo_core_efficiency_gpu9_20261005_v5_warm/manifest.json"
+  ],
+  "spec": {"K": 4, "gate": 3},
+  "common_env": {
+    "LOOPSPEC_OLMO_QK_NORM_DISPATCH": "1",
+    "LOOPSPEC_OLMO_QK_ROPE": "1"
+  },
+  "fusion_env": {
+    "LOOPSPEC_RAVEN_JOINT_Q1_K_MAX_NORMAL": "16",
+    "LOOPSPEC_RAVEN_ORDINARY_REPAIR": "off",
+    "LOOPSPEC_RAVEN_ORDINARY_REPAIR_CONTINUATION": "off",
+    "LOOPSPEC_RAVEN_ORDINARY_REPAIR_EARLY_SUCCESSORS": "off",
+    "LOOPSPEC_RAVEN_Q1_SIBLING_REUSE": "0",
+    "LOOPSPEC_RAVEN_Q1_FINAL_PREFIX": "off",
+    "LOOPSPEC_RAVEN_Q1_FINAL_PREFIX_CAPTURE": "0"
+  }
+}

@@ -1,4 +1,4 @@
-"""Huginn-specific arithmetic, distinct from Llama's half-pair narrow RoPE."""
+"""Layout-specific rotary math; Huginn and OLMo retain FP32 products."""
 import os
 import torch
 from torch import nn
@@ -63,3 +63,55 @@ class HuginnRotaryEmbedding(nn.Module):
                                imag * cos + real * sin), -1).flatten(-2).to(query.dtype)
         q, k = rotated.split((q_heads, key.shape[-1] // self.head_dim), dim=1)
         return q.reshape(query.shape), k.reshape(key.shape)
+
+
+class OlmoRotaryEmbedding(nn.Module):
+    """Released OLMo half-pair RoPE: FP32 trig/products, then a single cast.
+
+    Unlike Llama's narrow half-pair path, the imported HF OLMo rotary returns
+    FP32 cos/sin and rotates narrow Q/K in FP32. Preserve the CPU-derived
+    inverse frequencies, evaluate trig on the execution device, and never let
+    model dtype conversion narrow the frequency table.
+    """
+
+    def __init__(self, head_dim, max_position, base):
+        super().__init__()
+        if head_dim < 2 or head_dim % 2 or max_position < 1 or base <= 0:
+            raise ValueError('OLMo RoPE requires even positive head dimension, capacity and base')
+        self.head_dim = head_dim
+        self.max_position = max_position
+        self.is_neox_style = True
+        self.fused = os.environ.get('LOOPSPEC_RAVEN_FUSED_ROPE', '0') == '1'
+        inv = 1.0 / (base ** (torch.arange(0, head_dim, 2, device='cpu',
+                                         dtype=torch.float32) / head_dim))
+        # SGLang builds modules inside a target-device context and need not
+        # subsequently call model.to(). Keep CPU-derived values, not CPU buffers.
+        inv = inv.to(device=torch.empty(0).device)
+        self.register_buffer('inv_freq', inv, persistent=False)
+        self.register_buffer('cos_sin_cache', self._table(inv), persistent=False)
+
+    def _table(self, inv):
+        positions = torch.arange(self.max_position, device=inv.device, dtype=torch.float32)
+        angles = torch.outer(positions, inv)
+        return torch.cat((angles.cos(), angles.sin()), -1)
+
+    def _apply(self, fn, recurse=True):
+        inverse, table = self.inv_freq, self.cos_sin_cache
+        super()._apply(fn, recurse=recurse)
+        device = self.cos_sin_cache.device
+        self.inv_freq = inverse.to(device=device)
+        self.cos_sin_cache = (table if table.device == device else self._table(self.inv_freq))
+        return self
+
+    def forward(self, positions, query, key):
+        if self.fused and query.is_cuda:
+            from .raven_rope import olmo_rope
+            return olmo_rope(positions, query, key, self.cos_sin_cache, self.head_dim)
+        trig = self.cos_sin_cache.index_select(0, positions.reshape(-1))
+        cos, sin = (value.unsqueeze(1) for value in trig.chunk(2, -1))
+        def rotate(value):
+            heads = value.reshape(len(positions), value.shape[-1] // self.head_dim,
+                                  self.head_dim).float()
+            first, second = heads.chunk(2, -1)
+            return torch.cat((first*cos-second*sin, second*cos+first*sin), -1).to(value.dtype).reshape(value.shape)
+        return rotate(query), rotate(key)

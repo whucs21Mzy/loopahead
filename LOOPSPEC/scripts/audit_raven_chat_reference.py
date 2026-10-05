@@ -1,6 +1,7 @@
 """Independent released HF forward/cache, official chat inputs, normal EOS.
 
-No imports from sglang_recurrent; no serving blocks or attention replacements.
+No serving blocks or attention replacements. Retrofitted checkpoints require the
+local HF5 config compatibility shim; the downloaded model forward is untouched.
 Two initial-state policies are explicitly separated: released GPU RNG and an
 opt-in position bank for RNG isolation. SDPA/cuBLAS remain the released path.
 """
@@ -10,6 +11,8 @@ import json
 from pathlib import Path
 import sys
 import time
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import torch
 from transformers import AutoTokenizer
@@ -43,13 +46,24 @@ def main():
     # Transformers 5 tied-weight metadata compatibility only; forward untouched.
     if isinstance(cls._tied_weights_keys, list):
         cls._tied_weights_keys = {"lm_head.weight": "transformer.wte.weight"}
-    config = config_cls(**json.loads((args.model / "config.json").read_text()))
-    model = cls.from_pretrained(path, config=config, dtype=torch.bfloat16, local_files_only=True).eval().to("cuda")
-    tokenizer = AutoTokenizer.from_pretrained(path, local_files_only=True, trust_remote_code=True)
+    raw = json.loads((args.model / 'config.json').read_text())
+    compatibility = ['Transformers5 tied-weight metadata']
+    if not raw.get('tie_embeddings', True):
+        from sglang_recurrent.integrations.huggingface import RavenConfig
+        config_cls = RavenConfig
+        compatibility.append('HF5 config initialization ordering only; model forward unchanged')
+    config = config_cls(**raw)
+    if not config.tie_embeddings:
+        from raven_reference_loader import load_released_raven
+        model, _ = load_released_raven(path, config, dtype=torch.bfloat16)
+        compatibility.append('Strict original-class construction/loading; HF4 model omits HF5 post_init metadata')
+    else:
+        model = cls.from_pretrained(path, config=config, dtype=torch.bfloat16, local_files_only=True).eval().to("cuda")
+    tokenizer = AutoTokenizer.from_pretrained(path, config=config, local_files_only=True, trust_remote_code=False)
     cache_cls = sys.modules[cls.__module__].HuginnDynamicCache
     bank = None
     if "position" in args.policies:
-        bank = torch.empty((config.block_size, config.n_embd), dtype=torch.bfloat16, device="cpu")
+        bank = torch.empty((config.max_position_embeddings, config.n_embd), dtype=torch.bfloat16, device="cpu")
         torch.nn.init.trunc_normal_(bank, mean=0, std=config.init_values["std"],
             a=-3*config.init_values["std"], b=3*config.init_values["std"],
             generator=torch.Generator(device="cpu").manual_seed(0))
@@ -88,7 +102,8 @@ def main():
                        "eos_terminated": ids[-1] in case["eos_token_ids"],
                        "finish_reason": "eos" if ids[-1] in case["eos_token_ids"] else "length",
                        "seconds": time.perf_counter()-started,
-                       "quality": answer_quality(text, case["expected"]), "top2": steps}
+                       "quality": (answer_quality(text, case["expected"]) if case['expected'] is not None
+                                   else {'answer_status': 'not_scored', 'manual_review_required': True}), "top2": steps}
                 records.append(row)
                 (args.output / "requests.json").write_text(json.dumps(records, ensure_ascii=False, indent=2))
                 print(json.dumps({k: row[k] for k in ("policy", "name", "text", "finish_reason", "quality", "seconds")}, ensure_ascii=False), flush=True)
@@ -96,11 +111,11 @@ def main():
         "model_class": cls.__module__+"."+cls.__name__, "config_class": config_cls.__module__+"."+config_cls.__name__,
         "S": args.steps, "dtype": "bfloat16", "initial_policies": args.policies,
         "greedy_selection": "torch.argmax; smallest ID on exact ties",
-        "compatibility_changes": ["Transformers5 tied-weight metadata"],
+        "compatibility_changes": compatibility,
         "modeling_source_sha256": hashlib.sha256((args.model/"raven_modeling_minimal.py").read_bytes()).hexdigest(),
         "config_source_sha256": hashlib.sha256((args.model/"raven_config_minimal.py").read_bytes()).hexdigest(),
         "modeling_source":str((args.model/"raven_modeling_minimal.py").resolve()),
-        "rotary_table_dtype":str(model.freqs_cis.dtype),
+        "rotary_table_dtype":str(model.freqs_cis.dtype if hasattr(model, 'freqs_cis') else model.rotary_emb.inv_freq.dtype),
         "serving_math_imported": False, "HF_timings_are_diagnostic_not_matched_performance": True}, indent=2))
 
 

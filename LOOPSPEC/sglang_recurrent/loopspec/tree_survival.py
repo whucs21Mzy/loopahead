@@ -121,10 +121,11 @@ class TreeSurvivalLedger:
     A selected root can still have an uncommitted suffix at EOS. Full-context
     comparison prevents identical tokens on different ancestors being merged.
     """
-    def __init__(self, keep_records=False, collect_structure=False):
+    def __init__(self, keep_records=False, collect_structure=False, on_settled=None):
         self.active = []
         self.records = [] if keep_records else None
         self.structure = TreeStructureAccounting() if collect_structure else None
+        self.on_settled = on_settled
         self.counts = dict(calls=0, root_selected=0, ancestor_lost=0, suffix_lost=0,
                            complete=0, censored=0, path_nodes=0, final_nodes=0,
                            cache_used_nodes=0, final_cache_used_nodes=0,
@@ -169,6 +170,8 @@ class TreeSurvivalLedger:
 
     def _finish(self, row, outcome, *, actual=None):
         row.outcome = outcome
+        if self.on_settled is not None:
+            self.on_settled(row)
         graft = row.evidence.get('root_graft')
         if graft is not None:
             used = (len(row.tokens) > 1 and row.tokens[1] == graft['token']

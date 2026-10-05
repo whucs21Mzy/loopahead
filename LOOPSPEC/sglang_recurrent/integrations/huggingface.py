@@ -1,6 +1,8 @@
 """Transformers configurations for recurrent checkpoint compatibility."""
 
 from math import sqrt
+import json
+from pathlib import Path
 from typing import Any
 
 from transformers import AutoConfig, PreTrainedConfig
@@ -194,8 +196,27 @@ def register_recurrent_configs() -> None:
     AutoConfig.register(RavenConfig.model_type, RavenConfig, exist_ok=True)
 
 
+def load_recurrent_tokenizer(path: str | Path, **kwargs: Any) -> Any:
+    """Load local Raven tokenizers without executing their obsolete config.
+
+    The tokenizer itself is a standard HF tokenizer. Its AutoConfig fallback
+    must not instantiate the released HF4 config under HF5, especially for
+    Llama-3 scaled RoPE. This does not modify checkpoint files or token IDs.
+    """
+    from transformers import AutoTokenizer
+
+    config_file = Path(path) / "config.json"
+    if config_file.is_file():
+        raw = json.loads(config_file.read_text())
+        if raw.get("model_type") == RavenConfig.model_type:
+            kwargs.setdefault("config", RavenConfig(**raw))
+            kwargs["trust_remote_code"] = False
+    return AutoTokenizer.from_pretrained(str(path), **kwargs)
+
+
 __all__ = [
     "RavenConfig",
     "align_raven_special_token_ids",
     "register_recurrent_configs",
+    "load_recurrent_tokenizer",
 ]

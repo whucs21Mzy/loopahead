@@ -26,13 +26,15 @@ CASES = [
 ]
 
 
-def quality(ids, *, eos_ids=(), window=256):
+def quality(ids, *, eos_ids=(), window=256, min_periodic_tokens=256):
     """Token-level guard catches invisible EOS loops as well as text loops.
 
     Repeated n-grams alone are not disqualifying: code and arithmetic naturally
     repeat syntax. A >=256-token exact periodic run or a special-token-heavy
     tail is disqualifying; high n-gram repetition is otherwise only a warning.
     """
+    if min_periodic_tokens < 16:
+        raise ValueError('periodic guard needs a minimum run of at least 16 tokens')
     ids = list(ids)
     grams = [tuple(ids[i:i + 8]) for i in range(max(0, len(ids) - 7))]
     repeated = 1 - len(set(grams)) / len(grams) if grams else 0.0
@@ -42,7 +44,7 @@ def quality(ids, *, eos_ids=(), window=256):
         for index in range(period, len(ids)):
             run = run + 1 if ids[index] == ids[index - period] else 0
             length = run + period
-            if length >= max(256, 4 * period) and length > best['length']:
+            if length >= max(min_periodic_tokens, 4 * period) and length > best['length']:
                 best = dict(start=index - length + 1, length=length, period=period)
     stop_set = set(eos_ids)
     positions = [i for i, token in enumerate(ids) if token in stop_set]
@@ -50,7 +52,7 @@ def quality(ids, *, eos_ids=(), window=256):
     eos_fraction = sum(token in stop_set for token in tail) / len(tail) if tail else 0.0
     reasons = []
     if best['length']:
-        reasons.append('exact_periodic_run_at_least_256_tokens')
+        reasons.append(f'exact_periodic_run_at_least_{min_periodic_tokens}_tokens')
     if len(tail) >= 128 and eos_fraction >= 0.5:
         reasons.append('EOS_dominated_tail')
     return dict(repetition_eligible=not reasons, reasons=reasons,

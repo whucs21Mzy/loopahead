@@ -444,6 +444,11 @@ class BranchManager:
         parent.child_count += 1
         node.parent = parent
 
+    def peek_cursor(self, role: TimelineRole, stage_id: int, branch_id: int):
+        """Read existing role ownership without forking a missing timeline."""
+        node = self._branch_nodes.get(branch_id)
+        return None if node is None else getattr(node, f'{role}_cursors').get(stage_id)
+
     def get_or_create_cursors(
         self,
         role: TimelineRole,

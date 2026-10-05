@@ -67,6 +67,14 @@ class CoreKShape:
     probe_hidden: object = None
 
 
+@dataclass
+class PreparedCoreK:
+    shape: object
+    cursors: object
+    views: object
+    reserved: object
+
+
 class RavenOrdinaryCoreKGraphs:
     def __init__(self, graph, *, stride=None, max_width=None, causal=False, carry=None):
         model = graph.model_runner.model
@@ -121,6 +129,8 @@ class RavenOrdinaryCoreKGraphs:
                 out_cache_loc=graph.out_cache_loc[:width], seq_lens_sum=width,
                 spec_algorithm=SpeculativeAlgorithm.NONE, capture_hidden_mode=CaptureHiddenMode.NULL)
             batch.recurrent_role = 'recurrent'
+            if getattr(graph, 'causal_group_attn_backend', None) is not None:
+                batch.loopspec_attn_backend = graph.causal_group_attn_backend
             batches.append(batch)
         key = ShapeKey(size=width, variant_label=f'raven_ordinary_core_k{self.stride}_causal{int(self.causal)}')
         shape = CoreKShape(packed, metadata_stride, tuple(batches), key)
@@ -152,7 +162,12 @@ class RavenOrdinaryCoreKGraphs:
                 else:
                     batch.hidden_states, batch.injected = state.hidden, state.injected
                 graph._capture_mapping_and_attention_preamble(batch)
-                state = model.forward(batch.input_ids, batch.positions, batch)
+                grouped = getattr(batch, 'loopspec_attn_backend', None)
+                if grouped is not None:
+                    with forward_context(ForwardContext(attn_backend=grouped)):
+                        state = model.forward(batch.input_ids, batch.positions, batch)
+                else:
+                    state = model.forward(batch.input_ids, batch.positions, batch)
                 if shape.probe_hidden is not None:
                     shape.probe_hidden[offset].copy_(state.hidden)
                 if state.hidden.dtype != graph.recurrent_hidden_bank.dtype or not state.hidden.is_contiguous():
@@ -163,7 +178,8 @@ class RavenOrdinaryCoreKGraphs:
             graph.recurrent_metadata_banks[('recurrent', width)] = original
         return state
 
-    def execute(self, request, start_stages, tokens, branches, parents, slots):
+    def prepare(self, request, start_stages, tokens, branches, parents, slots):
+        """Stage/reserve without replay; core then post retain allocation order."""
         width = len(tokens)
         if len(set(slots)) != width:
             raise ValueError('ordinary K state slots must be unique')
@@ -195,18 +211,24 @@ class RavenOrdinaryCoreKGraphs:
         reserved = self.graph.decode_slots.allocate(width * self.stride)
         shape.payload.copy_(upload.host, non_blocking=True)
         upload._record_upload(shape.payload.device)
+        return PreparedCoreK(shape, cursors_by_step, views_by_step, reserved)
+
+    def execute(self, request, start_stages, tokens, branches, parents, slots):
+        prepared = self.prepare(request, start_stages, tokens, branches, parents, slots)
+        shape = prepared.shape
+        width = len(tokens)
         virtual_rows = (sum(cursor.pending_parent_req_pool_idx is not None
                             and cursor.pending_parent_req_pool_idx < 0
-                            for cursors in views_by_step for cursor in cursors)
+                            for cursors in prepared.views for cursor in cursors)
                         if self.probe and self.probe_causal else 0)
         if (self.probe and not getattr(request, '_ordinary_core_k_probed', False)
                 and width >= min(self.probe_min_width, max(self.shapes))
                 and (not self.probe_causal or virtual_rows)):
-            self._compare_native(request, shape, views_by_step, reserved, slots)
+            self._compare_native(request, shape, prepared.views, prepared.reserved, slots)
             request._ordinary_core_k_probed = True
         else:
             self.backend.replay(shape.key, shape.batches[-1])
-        commit_core_cursors(cursors_by_step, reserved)
+        commit_core_cursors(prepared.cursors, prepared.reserved)
         return shape.batches[-1]
 
     def _compare_native(self, request, shape, cursors_by_step, reserved, slots):

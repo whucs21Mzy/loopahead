@@ -46,6 +46,9 @@ class DecodeSlotPool:
         self.allocation_cursor = torch.zeros((), dtype=torch.int64, device=self.device)
         self.compactions = 0  # CPU queue rebuilds/refills, not K/V compactions.
         self.live: set[int] = set()
+        # Only shared read-only decode slots appear here. Ordinary exclusive
+        # ownership keeps its old path and allocation order.
+        self.shared_refs: dict[int, int] = {}
 
     def begin(self, allocated_slots: int) -> None:
         """Reset this request's allocation order after full-prompt prefill.
@@ -58,6 +61,8 @@ class DecodeSlotPool:
         """
         if not 0 <= allocated_slots <= self.capacity:
             raise ValueError("invalid graph decode KV allocation offset")
+        if self.shared_refs:
+            raise RuntimeError('recurrent decode reset with outstanding shared KV leases')
         if self.compactions:
             # A previous request rewrote the ring. Restore its original ID
             # order in place so captured graphs keep the same buffer address.
@@ -72,6 +77,18 @@ class DecodeSlotPool:
         self.recycled: list[int] = []  # Released IDs not yet appended to the ring.
         self.live = set()
         self.compactions = 0
+
+    def retain(self, slots: Iterable[int]) -> None:
+        """Pin another read-only owner; never put these IDs back in the ring.
+
+        All inputs are validated before mutation. Consumers must install
+        independent mapping cursors and release their leases exactly once.
+        """
+        slots = tuple(slots)
+        if len(set(slots)) != len(slots) or any(slot not in self.live for slot in slots):
+            raise RuntimeError('recurrent decode retained duplicate/unowned KV slots')
+        for slot in slots:
+            self.shared_refs[slot] = self.shared_refs.get(slot, 0) + 1
 
     def _wait_for_refill(self) -> None:
         """Wait for the previous upload before overwriting its pinned source.
@@ -153,14 +170,22 @@ class DecodeSlotPool:
     def release(self, slots: Iterable[int]) -> None:
         """Give owned decode KV IDs back to the CPU recycle queue; return None.
 
-        Timeline release calls this through the graph runner. Each ID must be
-        live and no longer needed by surviving timelines; duplicate/unowned IDs
-        raise RuntimeError. Process IDs sequentially, without rollback on error.
+        Timeline/cache release calls this through the graph runner. An extra
+        read-only lease postpones recycling until every owner has released it.
+        Each ID must be live; an unowned ID raises RuntimeError. Callers must
+        not release the same ownership twice. Process sequentially, without rollback.
         No K/V is cleared and no GPU upload occurs until a later refill. The
         caller must order pending GPU uses before any reuse overwrites the slot.
         """
         for slot in slots:
             if slot not in self.live:
                 raise RuntimeError("recurrent decode released an unowned KV slot")
+            refs = self.shared_refs.get(slot, 0)
+            if refs:
+                if refs == 1:
+                    del self.shared_refs[slot]
+                else:
+                    self.shared_refs[slot] = refs - 1
+                continue
             self.live.remove(slot)
             self.recycled.append(slot)

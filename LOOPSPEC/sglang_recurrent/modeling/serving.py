@@ -153,9 +153,9 @@ class RecurrentServingModel(nn.Module):
         """Load checkpoint (name, tensor) pairs into the model parameters.
 
         Map names before loading, including packed shards and shared weights.
-        Raven defaults to strict trained-parameter coverage in both directions;
-        only known derived RoPE buffers may be ignored. Ouro retains the
-        existing optional strict behavior.
+        Both families default to strict trained-parameter coverage in both
+        directions. Packed Q/K/V and gate/up shards must also be complete;
+        loading one shard must not mark the entire projection as initialized.
         Parameter-specific loader errors propagate to the caller.
         """
         # Keep both embedding and LM-head names when they share a parameter.
@@ -163,6 +163,7 @@ class RecurrentServingModel(nn.Module):
         params = dict(self.named_parameters(remove_duplicate=False))
         unmatched: list[str] = []
         loaded_parameters: set[int] = set()
+        loaded_shards: dict[int, set[str | int | None]] = {}
 
         for name, weight in weights:
             if self.spec.family == "raven" and name == "freqs_cis":
@@ -182,7 +183,7 @@ class RecurrentServingModel(nn.Module):
 
             parameter = params.get(target) if target is not None else None
             if parameter is None:
-                if self.spec.family == "raven" and name.endswith("rotary_emb.inv_freq"):
+                if name.endswith("rotary_emb.inv_freq"):
                     continue  # Derived, non-trained RoPE buffers.
                 unmatched.append(name)
                 continue
@@ -194,13 +195,25 @@ class RecurrentServingModel(nn.Module):
             else:
                 loader(parameter, weight, shard_id)
             loaded_parameters.add(id(parameter))
+            loaded_shards.setdefault(id(parameter), set()).add(shard_id)
 
-        strict = getattr(self.config, "strict_recurrent_weights", self.spec.family == "raven")
+        strict = getattr(self.config, "strict_recurrent_weights", True)
         if strict:
             missing = [name for name, parameter in self.named_parameters()
                        if id(parameter) not in loaded_parameters]
             if missing:
                 raise ValueError(f"missing recurrent model parameters: {missing[:12]}")
+            incomplete = []
+            for name, parameter in self.named_parameters():
+                shards = loaded_shards[id(parameter)]
+                if None in shards:
+                    continue  # A checkpoint may store the complete packed tensor.
+                expected = ({"q", "k", "v"} if ".qkv_proj." in name
+                            else {0, 1} if ".gate_up_proj." in name else None)
+                if expected is not None and not expected <= shards:
+                    incomplete.append((name, sorted(map(str, expected - shards))))
+            if incomplete:
+                raise ValueError(f"incomplete recurrent packed shards: {incomplete[:12]}")
 
         if unmatched:
             message = (

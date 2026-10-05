@@ -43,3 +43,12 @@ def test_eos_boundary_is_recorded_without_implying_death_repetition():
 def test_eos_dominated_nonperiodic_tail_is_rejected():
     result = module.quality([0 if i % 3 else i + 1 for i in range(1024)], eos_ids=[0])
     assert not result['repetition_eligible'] and 'EOS_dominated_tail' in result['reasons']
+
+
+def test_bounded_screen_can_reject_periodic_tails_shorter_than_its_output_cap():
+    ids = list(range(50, 114)) + [1, 2] * 60
+    assert module.quality(ids)['repetition_eligible']  # Existing long-screen policy unchanged.
+    strict = module.quality(ids, min_periodic_tokens=64)
+    assert not strict['repetition_eligible']
+    assert strict['longest_periodic_run']['period'] == 2
+    assert strict['reasons'] == ['exact_periodic_run_at_least_64_tokens']

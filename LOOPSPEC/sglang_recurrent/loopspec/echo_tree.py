@@ -1507,6 +1507,9 @@ class EchoQ1Tree:
     rank_sources: tuple[str | None, ...] = ()
     draft_topk: tuple[tuple[int, ...], ...] = ()
     draft_topk_sources: tuple[str | None, ...] = ()
+    # Proposal sibling ordinals survive row compaction. These are builder
+    # positions, not exact verifier-logits ranks; the root ordinal is zero.
+    builder_sibling_orders: tuple[int, ...] = ()
 
     @classmethod
     def from_chain(cls, tokens: Sequence[int]) -> "EchoQ1Tree":
