@@ -41,6 +41,13 @@ def tree_input_contexts(root_context, root_index, tree):
             or len(tree.depths) != len(tree.tokens) or tree.depths[0] != 0):
         raise ValueError('q1 state tree needs aligned actual root identity/depths')
     parents = {}
+    repairs = tuple(getattr(tree, 'repair_roots', ()))
+    if (len(set(repairs)) != len(repairs)
+            or any(not 0 < n < len(tree.tokens) or tree.depths[n] != 0 for n in repairs)):
+        raise ValueError('q1 state independent root indices/depths are invalid')
+    for node in repairs:
+        if tuple(i for i, visible in enumerate(tree.ancestor_mask[node]) if visible) != (node,):
+            raise ValueError('q1 repair root must see only itself in the suffix')
     for path in tree.paths:
         if not path or path[0] != 0:
             raise ValueError('q1 state tree path does not start at root')
@@ -50,9 +57,10 @@ def tree_input_contexts(root_context, root_index, tree):
                     or node in parents and parents[node] != parent):
                 raise ValueError('q1 state tree has invalid/conflicting causal ancestry')
             parents[node] = parent
-    if set(parents) != set(range(1, len(tree.tokens))):
+    if set(parents).intersection(repairs) or set(parents) | set(repairs) != set(range(1, len(tree.tokens))):
         raise ValueError('q1 state tree contains an unreachable input')
     contexts = {0: root_context}
+    contexts.update((node, root_context[:-1] + (int(tree.tokens[node]),)) for node in repairs)
     for node in sorted(parents, key=lambda n: tree.depths[n]):
         contexts[node] = contexts[parents[node]] + (int(tree.tokens[node]),)
     return tuple((contexts[node], root_index + tree.depths[node]) for node in range(len(tree.tokens)))
@@ -74,11 +82,12 @@ class CompletedQ1State:
 
 
 class Q1StateReuse:
-    def __init__(self, retain_slots, release_slots, *, mode, capacity=8, ttl=5):
-        if mode not in ('store', 'reuse') or capacity < 1 or ttl < 0:
+    def __init__(self, retain_slots, release_slots, *, mode, capacity=8, ttl=5, scope='all', per_tree=0):
+        if mode not in ('store', 'reuse') or capacity < 1 or ttl < 0 or scope not in ('all', 'tree_offpath', 'tree_heads', 'tree_roots') or type(per_tree) is not int or per_tree < 0:
             raise ValueError('invalid q1 state reuse mode/capacity/lifetime')
         self.retain_slots, self.release_slots = retain_slots, release_slots
-        self.mode, self.capacity, self.ttl = mode, capacity, ttl
+        self.mode, self.capacity, self.ttl, self.scope = mode, capacity, ttl, scope
+        self.per_tree = per_tree
         self.entries, self.receipts, self.counts = OrderedDict(), {}, Counter()
         self.origin = self.position_origin = None
         self.committed_context = ()
@@ -163,7 +172,7 @@ class Q1StateReuse:
         return entry
 
     def capture_tree(self, root, tree, hidden, injected, records, topk, predictions,
-                     *, position, cycle, read_bound):
+                     *, position, cycle, read_bound, selected_nodes=()):
         """Detach all existing real node rows BEFORE off-path KV is freed.
 
         Capture uses two bulk state copies, existing argmax/top-k readbacks,
@@ -178,7 +187,7 @@ class Q1StateReuse:
         roles = [(role, stage) for role, stage, *_ in records]
         if (len(topk) != count or len(predictions) != count
                 or any(not row for row in topk) or any(p < 0 for p in predictions)
-                or hidden.ndim != 2 or injected.shape != hidden.shape
+                or hidden.ndim != 2 or injected is not None and injected.shape != hidden.shape
                 or count > hidden.shape[0] or not records or len(set(roles)) != len(roles)):
             raise ValueError('q1 state tree needs all aligned real endpoint states/readouts/roles')
         seen = set()
@@ -194,14 +203,57 @@ class Q1StateReuse:
         if (self.origin is not None and origin != self.origin
                 or self.position_origin is not None and position_origin != self.position_origin):
             raise ValueError('q1 state tree changed input origin')
-        states, injections = hidden[:count].clone(), injected[:count].clone()
-        for node, (context, index) in enumerate(identities):
-            own_roles = tuple((r, s, slots[node]) for r, s, _, _, slots in records)
-            self.add(CompletedQ1State(context, index, position + tree.depths[node],
-                int(predictions[node]), tuple(topk[node]), states[node], injections[node],
-                own_roles, cycle, read_bound, 'tree'))
+        selected = set(selected_nodes)
+        if any(not 0 <= node < count for node in selected):
+            raise ValueError('q1 state tree selected nodes exceed real output rows')
+        nodes = list(range(count))
+        if self.scope in ('tree_offpath', 'tree_heads', 'tree_roots'):
+            nodes = [node for node in nodes if node not in selected]
+        if self.scope == 'tree_heads':
+            # Only a first divergence from the evaluated main prefix can be
+            # a real repair head. Deeper speculative off-path descendants do
+            # not become cache consumers merely because their tokens match.
+            parents = {node:parent for path in tree.paths for parent, node in zip(path, path[1:])}
+            repairs = set(getattr(tree, 'repair_roots', ()))
+            nodes = [node for node in nodes if parents.get(node) in selected or node in repairs]
+        elif self.scope == 'tree_roots':
+            nodes = [node for node in nodes if node in getattr(tree, 'repair_roots', ())]
+        self.counts['early_tree_eligible_snapshot_rows'] += len(nodes)
+        if self.per_tree:
+            # Earliest divergence can be consumed by a real q2/final repair;
+            # do not clone deep speculative tails solely to fill a cache.
+            # No new forward, new token or acceptance authority is introduced.
+            ranks = getattr(tree, 'cached_q1_ranks', ())
+            nodes.sort(key=lambda n: (tree.depths[n],
+                ranks[n] if ranks and ranks[n] is not None else count, n))
+            kept = nodes[:self.per_tree]
+            self.counts['early_tree_budget_omitted_rows'] += len(nodes) - len(kept)
+            nodes = kept
         self.counts['early_tree_calls'] += 1
         self.counts['early_tree_nodes'] += count
+        self.counts['early_tree_snapshot_rows'] += len(nodes)
+        if self.scope != 'all':
+            self.counts['early_tree_offpath_nodes'] += len(nodes)
+        if not nodes:
+            return
+        if nodes == list(range(count)):
+            states = hidden[:count].clone()
+            injections = None if injected is None else injected[:count].clone()
+        elif len(nodes) == 1:
+            states = hidden[nodes[0]:nodes[0]+1].clone()
+            injections = None if injected is None else injected[nodes[0]:nodes[0]+1].clone()
+        else:
+            import torch
+            node_ids = torch.tensor(nodes, dtype=torch.long, device=hidden.device)
+            states = hidden.index_select(0, node_ids)
+            injections = None if injected is None else injected.index_select(0, node_ids)
+        for offset, node in enumerate(nodes):
+            context, index = identities[node]
+            own_roles = tuple((r, s, slots[node]) for r, s, _, _, slots in records)
+            self.add(CompletedQ1State(context, index, position + tree.depths[node],
+                int(predictions[node]), tuple(topk[node]), states[offset],
+                None if injections is None else injections[offset],
+                own_roles, cycle, read_bound, 'tree'))
 
     def installed(self, entry, lane, *, steps):
         if self.entries.get(tuple(entry.context)) is not entry:

@@ -82,6 +82,13 @@ class RavenJointCoreKGraphs:
         if directory:
             from .joint_core_cost_probe import RavenJointCostProbe
             self.cost_probe = RavenJointCostProbe(self, directory)
+        self.tree_cost_probe = None
+        tree_cost_directory = os.environ.get('LOOPSPEC_RAVEN_TREE_COST_DIR')
+        if tree_cost_directory:
+            if directory:
+                raise ValueError('run joint-cost and tree-admission cost diagnostics separately')
+            from .raven_tree_cost_probe import RavenTreeCostProbe
+            self.tree_cost_probe = RavenTreeCostProbe(self, tree_cost_directory)
 
     def supports(self, normal, tree, steps):
         return (self.enabled and self.joint.mode == 'joined' and steps == self.stride
@@ -188,6 +195,8 @@ class RavenJointCoreKGraphs:
         first.sums.copy_(pending.joint_sums)
         if self.cost_probe is not None:
             self.cost_probe.run(request, pending, cycle, slots, reserved, records, start_stages)
+        if self.tree_cost_probe is not None:
+            self.tree_cost_probe.run(request, pending, cycle, slots, reserved, records, start_stages)
         if self.check and not getattr(request, '_joint_core_k_checked', False):
             self._compare(request, cycle, slots, reserved, records)
             request._joint_core_k_checked = True

@@ -1510,6 +1510,10 @@ class EchoQ1Tree:
     # Proposal sibling ordinals survive row compaction. These are builder
     # positions, not exact verifier-logits ranks; the root ordinal is zero.
     builder_sibling_orders: tuple[int, ...] = ()
+    # Optional independent repair inputs at the ROOT'S absolute position.
+    # These are not children of node 0 and never belong to its greedy paths.
+    # Only Ouro's explicitly gated root-repair experiment constructs them.
+    repair_roots: tuple[int, ...] = ()
 
     @classmethod
     def from_chain(cls, tokens: Sequence[int]) -> "EchoQ1Tree":

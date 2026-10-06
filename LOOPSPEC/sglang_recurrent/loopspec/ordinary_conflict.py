@@ -1,8 +1,9 @@
 """CPU-only q2-conflict parking policy for the ordinary causal wavefront.
 
 q2 is a scheduling hint, never final authorization. We can temporarily park
-deep q1 descendants when an observed parent q2 disagrees, retaining all state
-and KV. Direct children are not policy targets. Final still selects a branch
+q1 descendants when an observed parent q2 disagrees, retaining all state
+and KV. Direct children are protected by default; an explicit experiment
+may include them. Final still selects a branch
 normally; parked rows resume rather than being reset or committed early.
 """
 from dataclasses import dataclass
@@ -53,7 +54,8 @@ class OrdinaryConflictParking:
     """
 
     def __init__(self, stages, step_size, proposal_stage, second_stage, *,
-                 mode='shadow', hold_mode='early', maximum_receipts=4096):
+                 mode='shadow', hold_mode='early', maximum_receipts=4096, include_births=False,
+                 include_direct=False):
         if (stages < 1 or step_size < 1 or stages % step_size
                 or not 0 <= proposal_stage < stages
                 or (second_stage is not None and not proposal_stage < second_stage < stages - 1)):
@@ -67,6 +69,8 @@ class OrdinaryConflictParking:
         self.stages, self.step_size = stages, step_size
         self.proposal_stage, self.second_stage = proposal_stage, second_stage
         self.mode, self.hold_mode = mode, hold_mode
+        self.include_births = bool(include_births)
+        self.include_direct = bool(include_direct)
         self.maximum_receipts = maximum_receipts
         self.active = {}
         self.counts = dict(plans=0, conflict_parents=0, candidate_rows=0,
@@ -80,6 +84,8 @@ class OrdinaryConflictParking:
             censored_rows=0, censored_core_rows=0, censored_actual_rows=0,
             capacity_evicted_rows=0, capacity_evicted_core_rows=0,
             capacity_evicted_actual_rows=0, peak_receipts=0)
+        self.counts.update(would_hold_birth_rows=0, held_birth_rows=0,
+            would_hold_pending_tree_roots=0, held_pending_tree_roots=0)
         self._last_cycle = None
         self._last_plan = None
 
@@ -170,15 +176,17 @@ class OrdinaryConflictParking:
                 triggers[parent.branch] = parent
         candidate_owner = {}
         for lane in lanes:
-            if (lane.branch not in base_ready or lane.state is None
-                    or not self.proposal_stage < lane.stage < self.stages
+            birth = (self.include_births and lane.stage == 0
+                     and self.proposal_stage == self.step_size - 1)
+            if (lane.branch not in base_ready or (lane.state is None and not birth)
+                    or not (self.proposal_stage < lane.stage < self.stages or birth)
                     or getattr(lane, 'prefetched_q1', None) is not None):
                 continue
             edges = valid_edges[lane.branch]
-            # Choose the nearest conflict with at least one intervening lane.
-            # q1 and q2 direct children of that trigger are never targeted.
+            # Default: choose the nearest conflict with an intervening lane.
+            # Explicit direct mode also holds its q1 child, never its q2 child.
             for distance, (child, parent) in enumerate(edges, start=1):
-                if (distance >= 2 and parent.branch in triggers
+                if (distance >= (1 if self.include_direct else 2) and parent.branch in triggers
                         and child.token == parent.first_token
                         and child.origin_stage == self.proposal_stage):
                     candidate_owner[lane.branch] = parent
@@ -219,6 +227,10 @@ class OrdinaryConflictParking:
         self.counts['would_hold_core_rows'] += sum(core_work.values())
         self.counts['held_rows'] += len(actual)
         self.counts['held_core_rows'] += sum(core_work[branch] for branch in actual)
+        self.counts['would_hold_birth_rows'] += sum(by_branch[b].stage == 0 for b in would_hold)
+        self.counts['held_birth_rows'] += sum(by_branch[b].stage == 0 for b in actual)
+        self.counts['would_hold_pending_tree_roots'] += sum(bool(by_branch[b].pending_q1_tree_max_accept) for b in would_hold)
+        self.counts['held_pending_tree_roots'] += sum(bool(by_branch[b].pending_q1_tree_max_accept) for b in actual)
         for branch in sorted(would_hold):
             lane, parent = by_branch[branch], candidate_owner[branch]
             key = (parent.branch, lane.branch)

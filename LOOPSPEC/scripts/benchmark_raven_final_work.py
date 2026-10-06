@@ -142,8 +142,8 @@ def summarize(spec, rows, reference, config, cases):
     return result
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+def main(*, spec_builder=specs, scope=__doc__):
+    parser = argparse.ArgumentParser(description=scope)
     parser.add_argument('--root', type=Path, required=True)
     parser.add_argument('--model', type=Path, default=REPO/'models/Raven-Llama-3.2')
     parser.add_argument('--gpu', type=int, default=5, choices=[i for i in range(10) if i != 6])
@@ -156,6 +156,7 @@ def main():
     parser.add_argument('--preset', type=Path, default=PRESET,
                         help='Explicit archived scheduling profile; default remains shared Huginn S32/K8')
     parser.add_argument('--dry-run', action='store_true')
+    parser.add_argument('--reverse', action='store_true', help='Reverse fusion order; baseline stays first')
     args = parser.parse_args()
     if args.cap < 32 or args.rounds < 1:
         parser.error('cap >=32 and rounds >=1 required')
@@ -172,11 +173,14 @@ def main():
         if args.context_length < needed or args.context_length > declared:
             parser.error(f'context capacity must be in [{needed}, {declared}] for these requests')
     write_json(root/'raven_prompts.json', cases)
-    selected = [s for s in specs(model, minimum=args.minimum, context_length=args.context_length,
-                               preset=args.preset)
+    selected = [s for s in spec_builder(model, minimum=args.minimum, context_length=args.context_length,
+                                      preset=args.preset)
                 if s['name'] in args.arms.split(',')]
     if {s['name'] for s in selected} != set(args.arms.split(',')):
         raise ValueError('unknown benchmark arm')
+    if args.reverse:
+        selected = [s for s in selected if s['arm'] != 'fusion'] + list(reversed(
+            [s for s in selected if s['arm'] == 'fusion']))
     digest = strict_source_digest()
     _, preset_digest, preset_paths = load_preset(args.preset)
     if not set(preset_paths) <= set(source_files()):
@@ -198,7 +202,7 @@ def main():
         selected_preset_sources=[str(p.relative_to(REPO)) for p in preset_paths],
         S=config['mean_recurrence'], K=selected[0]['K'], q2=selected[0]['second'],
         initial_state_policy='diagnostic position seed 0, NOT released global RNG',
-        scope=__doc__))
+        scope=scope))
     if args.dry_run:
         print(json.dumps(dict(root=str(root), names=[s['name'] for s in selected])))
         return

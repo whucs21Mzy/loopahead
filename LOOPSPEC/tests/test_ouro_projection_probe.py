@@ -51,6 +51,35 @@ def test_kernel_install_rejects_bad_policy_and_quantization(monkeypatch):
         install_ouro_projection(NS(tp_size=2), 'qkv')
 
 
+def test_narrow_projection_window_is_explicit_and_validated(monkeypatch):
+    from sglang_recurrent.modeling.ouro_projection import projection_window
+    monkeypatch.delenv('LOOPSPEC_OURO_PROJECTION_MIN_ROWS', raising=False)
+    monkeypatch.delenv('LOOPSPEC_OURO_PROJECTION_MAX_ROWS', raising=False)
+    assert projection_window() == (17, 32)
+    monkeypatch.setenv('LOOPSPEC_OURO_PROJECTION_MIN_ROWS', '1')
+    monkeypatch.setenv('LOOPSPEC_OURO_PROJECTION_MAX_ROWS', '16')
+    assert projection_window() == (1, 16)
+    monkeypatch.setenv('LOOPSPEC_OURO_PROJECTION_MAX_ROWS', '0')
+    with pytest.raises(ValueError, match='window'):
+        projection_window()
+
+
+def test_projection_context_restores_every_module_on_error():
+    from types import SimpleNamespace as NS
+    from sglang_recurrent.modeling.ouro_projection import projection_dispatch
+    def module():
+        return NS(forward=lambda x: (x*3, None), tp_size=1, bias=None,
+            weight=torch.ones(4, 4), quant_method=type('UnquantizedLinearMethod', (), {})())
+    qkv, output, down = module(), module(), module()
+    block = NS(self_attn=NS(qkv_proj=qkv, o_proj=output), mlp=NS(down_proj=down))
+    previous = [m.forward for m in (qkv, output, down)]
+    with pytest.raises(RuntimeError, match='restore'):
+        with projection_dispatch([block], 'balanced', cols=64):
+            assert all(m.forward is not f for m, f in zip((qkv, output, down), previous))
+            raise RuntimeError('restore')
+    assert all(m.forward is f for m, f in zip((qkv, output, down), previous))
+
+
 def test_silu_disabled_and_cpu_fallback(monkeypatch):
     from types import SimpleNamespace as NS
     from sglang_recurrent.modeling.ouro_pointwise import install_ouro_silu
@@ -137,3 +166,24 @@ def test_projection_dispatch_measured_widths_and_native_fallback(rows, monkeypat
                     if 17 <= rows <= 32 else original(x)[0])
         assert torch.equal(actual,expected)
         assert module.weight is weight
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA required')
+@pytest.mark.parametrize('rows', [1, 8, 13, 16, 17])
+def test_explicit_narrow_dispatch_retains_native_outside_window(rows, monkeypatch):
+    from types import SimpleNamespace as NS
+    from sglang_recurrent.modeling.skinny_gemm import skinny_linear
+    monkeypatch.setenv('LOOPSPEC_OURO_PROJECTION_KERNEL', 'balanced')
+    monkeypatch.setenv('LOOPSPEC_OURO_PROJECTION_MIN_ROWS', '1')
+    monkeypatch.setenv('LOOPSPEC_OURO_PROJECTION_MAX_ROWS', '16')
+    monkeypatch.setenv('LOOPSPEC_OURO_PROJECTION_BLOCK_COLS', '64')
+    weight = torch.randn(128, 256, device='cuda', dtype=torch.bfloat16)*.01
+    x = torch.randn(rows, 256, device='cuda', dtype=weight.dtype)
+    for kind in ('qkv', 'o', 'down'):
+        original = lambda x: (F.linear(x, weight), None)
+        module = NS(forward=original, tp_size=1, bias=None, weight=weight,
+            quant_method=type('UnquantizedLinearMethod', (), {})())
+        install_ouro_projection(module, kind)
+        expected = (skinny_linear(x, weight, splits=1 if kind=='qkv' else 4, block_cols=64)
+                    if rows <= 16 else original(x)[0])
+        assert torch.equal(module.forward(x)[0], expected)

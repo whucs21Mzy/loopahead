@@ -323,10 +323,16 @@ def _attach_ordinary_readout_cache(executor, parent, child):
     return True
 
 
-def _birth_ordinary_repairs(executor, rows, parents, next_branch, limit, committed):
+def _birth_ordinary_repairs(executor, rows, parents, next_branch, limit, committed,
+                            *, committed_context=None):
     policy = getattr(executor, '_ordinary_repair', None)
     if policy is None:
         return next_branch
+    bind_frontier = getattr(policy, 'bind_frontier', None)
+    if callable(bind_frontier):
+        if committed_context is None:
+            raise RuntimeError('ordinary boundary repair needs the complete committed context')
+        bind_frontier(committed, committed_context)
     reserve = min(8, executor.schedule.max_rows // 4)
     cache = getattr(executor, '_q1_sibling_cache', None)
     selective = getattr(cache, 'scope', 'all') == 'repair'
@@ -1121,6 +1127,27 @@ def continue_pipelined(
                 parked = set(plan.held_branches)
                 held.extend(lane for lane in runnable if lane.branch in parked)
                 runnable = [lane for lane in runnable if lane.branch not in parked]
+        repair_policy = getattr(executor, '_ordinary_repair', None)
+        probe_graph = getattr(getattr(getattr(executor,'request',None),'runner',None),'decode_cuda_graph_runner',None)
+        probe_core = getattr(probe_graph,'raven_ordinary_core_k',None)
+        if getattr(probe_core,'marginal_probe',None) is not None:
+            executor.request._repair_margin_branches = {r.branch for r in runnable
+                if r.q1_repair_dormant and not any(other.parent_branch == r.branch for other in runnable)}
+        head_admission = getattr(repair_policy, 'head_admission', None)
+        if head_admission is not None:
+            # Exact actual ready NORMAL width. A future tree is built later
+            # in executor.forward, so do not guess its physical graph width.
+            # Joint batches remain fail-open until that layout is available.
+            graph = getattr(getattr(executor, 'request', None), 'runner', None)
+            graph = getattr(graph, 'decode_cuda_graph_runner', None)
+            normal_k = getattr(graph, 'raven_ordinary_core_k', None)
+            has_tree = any(r.pending_q1_tree_max_accept for r in runnable)
+            supported = lambda width: (causal_wide and not has_tree and normal_k is not None
+                                        and width in normal_k.shapes)
+            prefix = max((len(r.context)-1 for r in runnable),default=0)
+            runnable, deferred = repair_policy.filter_unstarted_batch(runnable,lanes,
+                committed=len(committed),tree=0,prefix=prefix,supported=supported)
+            held.extend(deferred)
         if not runnable:
             raise RuntimeError("pipeline has no causal-ready lanes")
         bonus_lane: PipelineLane | None = None
@@ -1514,11 +1541,13 @@ def continue_pipelined(
             continued = lane
             repair_policy = getattr(executor, '_ordinary_repair', None)
             if end_stage == second_stage and repair_policy is not None:
+                gain_cycle = ({'cycle': executor.metrics['pipeline_cycles']}
+                    if getattr(repair_policy, 'final_gain', None) is not None else {})
                 if boundary is None:
-                    repair_policy.observe_q2(lane, result.prediction, (*lanes, *children))
+                    repair_policy.observe_q2(lane, result.prediction, (*lanes, *children), **gain_cycle)
                 else:
                     repair_policy.observe_q2(lane, result.prediction, (*lanes, *children),
-                                             completed_stages=repair_completed_stages)
+                                             completed_stages=repair_completed_stages, **gain_cycle)
             if end_stage in proposal_stages and result.proposed:
                 # Save this proposal on the parent lane for final verification.
                 # A q2 proposal does not replace the saved q1 proposal or remove
@@ -1752,6 +1781,11 @@ def continue_pipelined(
         # The selected chain may contain several already-computed final lanes.
         # Commit only the consecutive selected ancestry, never speculative
         # siblings merely because they happened to reach final in this cycle.
+        final_gain = getattr(getattr(executor, '_ordinary_repair', None), 'final_gain', None)
+        if final_gain is not None:
+            final_gain.progress((*following, *(item[0] for item in finals)),
+                final_ready={item[0].branch for item in finals},
+                cycle=executor.metrics['pipeline_cycles'])
         final_reuse_audit = getattr(executor, "_ordinary_final_reuse_audit", None)
         if final_reuse_audit is not None:
             final_reuse_audit.observe(executor.metrics["pipeline_cycles"], finals, following,
@@ -1794,6 +1828,12 @@ def continue_pipelined(
                     ),
                     None,
                 )
+                choose_critical = (getattr(executor, 'select_critical_final_successor', None)
+                    if getattr(executor, '_ouro_final_critical', None) is not None else None)
+                if callable(choose_critical):
+                    selected = choose_critical(lane, result, selected,
+                        (*following, *(item[0] for item in pending_finals)),
+                        {item[0].branch for item in pending_finals})
                 repair_policy = getattr(executor, '_ordinary_repair', None)
                 if selected is not None and selected.q1_repair_dormant and repair_policy is not None:
                     selected = repair_policy.reuse(lane, result.prediction, [selected],
@@ -1832,6 +1872,12 @@ def continue_pipelined(
 
                 accepted_stage = result.accepted_stage
                 selected_branch = selected.branch
+                if final_gain is not None:
+                    final_gain.selected(lane, selected, cycle=executor.metrics['pipeline_cycles'],
+                        final_ready=any(item[0] is selected for item in pending_finals))
+                    head = getattr(executor._ordinary_repair,'head_admission',None)
+                    if head is not None:
+                        head.selected(lane,selected,cycle=executor.metrics['pipeline_cycles'])
                 rejection = getattr(repair_policy, 'rejection', None)
                 if rejection is not None:
                     rejection.selected(lane, selected,
@@ -1849,6 +1895,12 @@ def continue_pipelined(
                 record_wait_root = getattr(executor, 'record_ordinary_selected_root', None)
                 if callable(record_wait_root):
                     record_wait_root(selected, any(item[0] is selected for item in pending_finals))
+                record_critical = (getattr(executor, 'record_critical_final_successor', None)
+                    if getattr(executor, '_ouro_final_critical', None) is not None else None)
+                if callable(record_critical):
+                    record_critical(lane, result, selected,
+                        (*following, *(item[0] for item in pending_finals)),
+                        {item[0].branch for item in pending_finals})
                 record_block_parent = getattr(
                     executor, "record_q1_block_parent_decision", None
                 )
@@ -2423,7 +2475,8 @@ def continue_pipelined(
         next_branch = _reuse_raven_q2_siblings(executor, following, parents, next_branch, max_new_tokens)
         next_branch = _fill_raven_ordinary_q1_suffix(executor, following, parents, next_branch, max_new_tokens)
         next_branch = _birth_ordinary_repairs(executor, following, parents, next_branch,
-            max_new_tokens, len(committed))
+            max_new_tokens, len(committed),
+            committed_context=tuple(initial_context) + tuple(committed))
         select_tree_root = getattr(executor, 'select_next_q1_tree_root', None)
         if callable(select_tree_root) and len(committed) < max_new_tokens:
             select_tree_root(tuple(following), len(committed), tuple(initial_context) + tuple(committed))

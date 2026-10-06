@@ -44,7 +44,7 @@ class OrdinaryRepairPolicy:
     def __init__(self, *, step_size, max_leaves=4, mode='top2', span=1,
                  stages=None, second_loop=None, min_gain=0.05, continuation='off',
                  early_successors='off', boundary='off', boundary_q2_support=0,
-                 boundary_tail='off'):
+                 boundary_tail='off', frontier_window=None, min_survival=0., max_active_rows=None):
         if (step_size < 1 or max_leaves < 1 or span < 1 or span > max_leaves
                 or mode not in ('top2', 'shadow', 'top2_q2_gate', 'top2_critical')):
             raise ValueError('invalid ordinary repair policy')
@@ -93,6 +93,72 @@ class OrdinaryRepairPolicy:
             self.critical = CriticalPrewarm(stages=stages, step_size=step_size,
                 second_loop=second_loop, counts=self.counts, q2_tokens=self.q2_tokens,
                 min_gain=min_gain)
+        if (frontier_window is not None and (type(frontier_window) is not int or frontier_window < 0)
+                or not 0. <= min_survival <= 1.):
+            raise ValueError('repair frontier window/survival must be nonnegative and finite')
+        if max_active_rows is not None and (type(max_active_rows) is not int or max_active_rows < 1):
+            raise ValueError('repair active row limit must be a positive integer')
+        if (frontier_window is not None or min_survival or max_active_rows is not None) and self.critical is None:
+            raise ValueError('selective repair admission requires critical repair')
+        self.frontier_window, self.min_survival = frontier_window, min_survival
+        self.max_active_rows = max_active_rows
+        self.final_gain = None
+        self._final_decisions, self._offered_final_decisions = {}, {}
+        self.head_admission = None
+        self._head_plans, self._head_offers = {}, {}
+
+    def configure_final_gain(self, mode, *, warmup=8, probe_interval=8, prior_count=8):
+        if self.mode != 'top2_critical' or self.critical is None:
+            raise ValueError('FINAL gain calibration requires top2_critical repair')
+        from .repair_final_gain import RepairFinalGain
+        self.final_gain = RepairFinalGain(stages=self.critical.stages, step_size=self.step,
+            mode=mode, minimum=self.critical.min_gain, warmup=warmup,
+            probe_interval=probe_interval, prior_count=prior_count)
+
+    def configure_head_admission(self, mode, *, costs=None, margin=.10, probe_interval=8, keep_records=False):
+        if self.mode != 'top2_critical' or self.final_gain is None:
+            raise ValueError('specific head admission requires critical FINAL gain calibration')
+        if self.final_gain.mode != ('audit' if mode == 'audit' else 'gate'):
+            raise ValueError('specific head audit must use FINAL audit; lead/net must use FINAL gate')
+        from .repair_head_admission import RepairHeadAdmission
+        self.head_admission = RepairHeadAdmission(mode=mode, stages=self.critical.stages,
+            step=self.step, costs=costs, margin=margin, probe_interval=probe_interval,keep_records=keep_records)
+
+    def filter_unstarted_batch(self, runnable, rows, *, committed, tree, prefix, supported):
+        """Only defer new unpaid EXTRA leaves. Paid states/main rows never stop."""
+        admission = self.head_admission
+        if admission is None:
+            return list(runnable), []
+        active = [r for r in runnable if r.prefetched_q1 is None
+                  and not r.pending_q1_tree_max_accept and r.prefetched_q2 is None]
+        width = len(active)
+        deferred = []
+        # A dependent must not refer to an absent same-role ancestor. Iterate
+        # leaf-first, and use the current shrinking ACTUAL ready batch width.
+        for row in reversed(active):
+            if (row.stage != 0 or row.state is not None or not row.q1_repair_dormant
+                    or row.q1_repair_parked or row.branch not in admission.inputs
+                    or row.q1_repair_computed_causal
+                    or any(r.parent_branch == row.branch for r in rows)):
+                continue
+            parent = next((r for r in rows if r.branch == row.parent_branch), None)
+            receipt = self.final_gain.pending.get(row.branch)
+            if parent is None or receipt is None:
+                continue
+            other = [r for r in rows if r is not row]
+            plan = self.critical.estimate(parent,row.token,other)
+            lead = admission.evaluate(parent,plan,other,committed=committed,q2_tokens=self.q2_tokens)
+            score = self.final_gain.calibrated_score(receipt.group,plan)
+            if lead.protected:
+                score = max(score,plan.risk*lead.lead)
+            if admission.defer(row,lead=lead,score=score,
+                    group=self.final_gain.groups[receipt.group],gain=self.final_gain,
+                    normal=width,tree=tree,prefix=prefix,
+                    supported=supported(width) and supported(width-1)):
+                deferred.append(row)
+                width -= 1
+        denied = {r.branch for r in deferred}
+        return [r for r in runnable if r.branch not in denied], deferred
 
     def candidates(self, rows, committed):
         if self.critical is not None:
@@ -106,11 +172,15 @@ class OrdinaryRepairPolicy:
             and not row.q1_repair_offered and row.index >= committed),
             key=lambda row: (row.index, not row.q1_repair_dormant, row.branch))
 
-    def _critical_candidates(self, rows, committed):
+    def _critical_candidates(self, rows, committed, *, admission_rows=None):
         self._plans = {}
+        self._final_decisions.clear()
+        self._head_plans.clear()
         self._boundary_tail_plans.clear()
         self._parents_stage = {row.branch: row.stage for row in rows}
-        for row in rows:
+        # Optional proposal scope, with ALL rows retained for exact-child and
+        # ancestor dependency estimates. The default Raven path is unchanged.
+        for row in rows if admission_rows is None else admission_rows:
             continuation = row.q1_repair_dormant and row.branch in self.receipts
             if (row.stage < self.step or row.stage >= self.critical.stages
                     or row.first_token is None or row.q1_repair_parked
@@ -157,12 +227,38 @@ class OrdinaryRepairPolicy:
                 if plan.reason == 'already_live':
                     row.q1_repair_offered = True
                 continue
+            # Admission only: ordinary q2/FINAL recovery and already-warmed
+            # exact children are untouched. Score the entire ancestor path,
+            # not the conditional top-2 hit rate on an unconfirmed prefix.
+            if self.frontier_window is not None and row.index - committed > self.frontier_window:
+                self.counts['frontier_window_skips'] += 1
+                continue
+            if plan.risk < self.min_survival:
+                self.counts['survival_skips'] += 1
+                continue
+            if self.final_gain is not None:
+                decision = self.final_gain.decide(row, plan, committed=committed,
+                    q2=self.q2_tokens.get(row.branch))
+                if self.head_admission is not None:
+                    lead = self.head_admission.evaluate(row,plan,rows,
+                        committed=committed,q2_tokens=self.q2_tokens)
+                    self._head_plans[row.branch] = lead
+                    if lead.protected and self.head_admission.mode != 'audit':
+                        if not decision.launch:
+                            self.head_admission.counts['class_gate_overrides'] += 1
+                        decision = replace(decision,launch=True,
+                            score=max(decision.score,plan.risk*lead.lead))
+                if not decision.launch:
+                    continue
+                self._final_decisions[row.branch] = decision
             self._plans[row.branch] = plan
         return sorted((row for row in rows if row.branch in self._plans),
             key=lambda row: (row.branch not in self._boundary_tail_plans
                              if self.boundary_tail in ('first', 'chain') else False,
                              not row.q1_repair_dormant if self.early_successors == 'tails' else False,
-                             -self._plans[row.branch].gain, row.index,
+                             -(self._final_decisions[row.branch].score
+                               if self.final_gain is not None and self.final_gain.mode != 'audit'
+                               else self._plans[row.branch].gain), row.index,
                              not row.q1_repair_dormant, row.branch))
 
     def offer(self, parent, rows):
@@ -170,6 +266,15 @@ class OrdinaryRepairPolicy:
             plan = self._plans.get(parent.branch)
             if plan is None or matching_child(parent, plan.token, rows):
                 return None
+            # Bound only additional repair work, never the main wavefront.
+            # A cached q1 row needs no current core iteration. Existing exact
+            # children were handled above and keep every hidden/KV/progress.
+            if self.max_active_rows is not None:
+                active = sum(not row.q1_repair_parked and row.prefetched_q1 is None
+                             and not row.pending_q1_tree_max_accept for row in rows)
+                if active >= self.max_active_rows:
+                    self.counts['active_width_skips'] += 1
+                    return None
             self.counts['offers'] += 1
             dormant = [row for row in rows if row.q1_repair_dormant]
             if (sum(not row.q1_repair_parked for row in dormant) >= self.maximum
@@ -184,6 +289,10 @@ class OrdinaryRepairPolicy:
             parent.q1_repair_offered = True
             self.counts['q1_rows'] += 1
             self._offered_plans[parent.branch] = plan
+            if self.final_gain is not None:
+                self._offered_final_decisions[parent.branch] = self._final_decisions[parent.branch]
+            if self.head_admission is not None:
+                self._head_offers[parent.branch] = self._head_plans[parent.branch]
             if parent.branch in self._boundary_tail_plans:
                 self._boundary_tail_offers.add(parent.branch)
                 self.counts['boundary_tail_offers'] += 1
@@ -226,6 +335,11 @@ class OrdinaryRepairPolicy:
 
     def born(self, lane):
         self.receipts[lane.branch] = (lane.index, lane.token, lane.context)
+        if self.final_gain is not None:
+            decision = self._offered_final_decisions.pop(lane.parent_branch)
+            self.final_gain.born(lane, decision)
+        if self.head_admission is not None:
+            self.head_admission.born(lane,self._head_offers.pop(lane.parent_branch))
         if lane.parent_branch in self._boundary_tail_offers:
             self._boundary_tail_offers.remove(lane.parent_branch)
             self._boundary_tail_receipts[lane.branch] = self.receipts[lane.branch]
@@ -244,8 +358,10 @@ class OrdinaryRepairPolicy:
         if self.early_successors != 'off' and lane.q1_repair_depth:
             self.counts['early_tail_births'] += 1
 
-    def observe_q2(self, parent, token, rows, *, completed_stages=None):
+    def observe_q2(self, parent, token, rows, *, completed_stages=None, cycle=None):
         self.q2_tokens[parent.branch] = int(token)
+        if self.final_gain is not None:
+            self.final_gain.observe_q2(parent, int(token), cycle=cycle)
         if self.early_successors != 'off':
             self._park_q2_rejected_subtrees(parent, token, rows, completed_stages=completed_stages)
             return
@@ -314,6 +430,8 @@ class OrdinaryRepairPolicy:
         chosen.q1_repair_dormant = False
         self.counts[kind + '_revived'] += int(chosen.q1_repair_parked)
         chosen.q1_repair_parked = False
+        if self.final_gain is not None:
+            self.final_gain.observe_readout_births(chosen, cycle=cycle)
         if self.wavefront is not None:
             self.wavefront.selected(parent, chosen, kind=kind)
         self.counts[kind + '_reused'] += 1
@@ -324,6 +442,10 @@ class OrdinaryRepairPolicy:
         return chosen
 
     def committed(self, lane, token=None, *, cycle=None):
+        if self.head_admission is not None and self.final_gain is not None and token is not None:
+            self.head_admission.finalized(lane,self.final_gain.pending.get(lane.branch),cycle=cycle)
+        if self.final_gain is not None and token is not None:
+            self.final_gain.committed(lane, int(token), cycle=cycle)
         tail = self._boundary_tail_receipts.pop(lane.branch, None)
         if tail is not None:
             if tail != (lane.index, lane.token, lane.context):
@@ -371,6 +493,10 @@ class OrdinaryRepairPolicy:
                 self.counts['critical_used_estimated_lead_cycles'] += plan.lead
 
     def retain(self, rows):
+        if self.head_admission is not None:
+            self.head_admission.retain(rows)
+        if self.final_gain is not None:
+            self.final_gain.retain(rows)
         if self.boundary is not None:
             self.boundary.retain(rows)
         if self.wavefront is not None:
@@ -394,6 +520,8 @@ class OrdinaryRepairPolicy:
             self._plans.clear()
             self._parents_stage.clear()
             self._offered_plans.clear()
+            self._final_decisions.clear()
+            self._offered_final_decisions.clear()
             self._boundary_tail_plans.clear()
             self._boundary_tail_offers.clear()
 
@@ -420,6 +548,8 @@ class OrdinaryRepairPolicy:
             'early_resident_peak', 'early_tail_readout_reused')
         values = {**dict.fromkeys(required, 0), **self.counts}
         return {**{'ordinary_repair_' + k: v for k, v in values.items()},
+                **(self.final_gain.metrics() if self.final_gain is not None else {}),
+                **(self.head_admission.metrics() if self.head_admission is not None else {}),
                 **(self.boundary.metrics() if self.boundary is not None else {}),
                 **(self.rejection.metrics() if self.rejection is not None else {}),
                 **(self.wavefront.metrics() if self.wavefront is not None else {}),

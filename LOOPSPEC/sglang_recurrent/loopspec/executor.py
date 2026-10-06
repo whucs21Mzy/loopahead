@@ -517,18 +517,22 @@ class LosslessLoopSpecExecutor:
         self.ordinary_causal_extra_finals = 0
         self.ordinary_causal_batched_commits = 0
         self.ordinary_causal_target_bypasses = 0
-        conflict_mode = os.environ.get('LOOPSPEC_RAVEN_CONFLICT_PARK', 'off')
+        conflict_mode = os.environ.get('LOOPSPEC_OURO_CONFLICT_PARK', 'off') if self.ouro_causal_wide else os.environ.get('LOOPSPEC_RAVEN_CONFLICT_PARK', 'off')
         self._ordinary_conflict = None
         if conflict_mode != 'off':
             if (not self.ordinary_causal_active or sampling is not None
                     or echo_q1_block_consume or self.ordinary_two_cycle
                     or int(os.environ.get('LOOPSPEC_RAVEN_PRIVATE_STAIRCASE_CYCLES', '0'))):
-                raise ValueError('conflict parking requires greedy always-active Raven causal-wide, no target/private blocks')
+                raise ValueError('conflict parking requires greedy always-active causal-wide, no target/private blocks')
             self._ordinary_conflict = OrdinaryConflictParking(
                 stages=self.schedule.stages, step_size=self.schedule.step_size,
                 proposal_stage=self.schedule.proposal_stage, second_stage=self.schedule.second_stage,
                 mode=conflict_mode,
-                hold_mode=os.environ.get('LOOPSPEC_RAVEN_CONFLICT_HOLD', 'early'))
+                hold_mode=os.environ.get('LOOPSPEC_OURO_CONFLICT_HOLD' if self.ouro_causal_wide
+                                         else 'LOOPSPEC_RAVEN_CONFLICT_HOLD', 'early'),
+                include_births=self.ouro_causal_wide and os.environ.get('LOOPSPEC_OURO_CONFLICT_BIRTHS', '0') == '1',
+                include_direct=os.environ.get('LOOPSPEC_OURO_CONFLICT_DIRECT' if self.ouro_causal_wide
+                    else 'LOOPSPEC_RAVEN_CONFLICT_DIRECT', '0') == '1')
         self.ordinary_patch_batches = int(os.environ.get('LOOPSPEC_RAVEN_ORDINARY_PATCH_BATCHES', '0'))
         self.ordinary_patch_rows = int(os.environ.get('LOOPSPEC_RAVEN_ORDINARY_PATCH_ROWS', '6'))
         self.ordinary_patch_window = int(os.environ.get('LOOPSPEC_RAVEN_ORDINARY_PATCH_WINDOW', '6'))
@@ -619,6 +623,18 @@ class LosslessLoopSpecExecutor:
             if repair_mode == 'top2_q2_gate' and self.schedule.second_stage is None:
                 raise ValueError('q2-gated ordinary repair requires a q2 readout')
             repair_class, repair_extra = OrdinaryRepairPolicy, {'mode': repair_mode}
+            repair_window = int(os.environ.get('LOOPSPEC_RAVEN_REPAIR_FRONTIER_WINDOW', '-1'))
+            repair_survival = float(os.environ.get('LOOPSPEC_RAVEN_REPAIR_MIN_SURVIVAL', '0'))
+            repair_active = int(os.environ.get('LOOPSPEC_RAVEN_REPAIR_ACTIVE_ROWS', '0'))
+            if repair_window < -1:
+                raise ValueError('repair frontier window must be -1 or nonnegative')
+            if repair_active < 0:
+                raise ValueError('repair active row limit must be nonnegative')
+            if repair_window != -1 or repair_survival or repair_active:
+                if repair_mode != 'top2_critical':
+                    raise ValueError('repair frontier/survival admission requires top2_critical')
+                repair_extra.update(frontier_window=None if repair_window == -1 else repair_window,
+                                    min_survival=repair_survival, max_active_rows=repair_active or None)
             if repair_early != 'off':
                 repair_extra['early_successors'] = repair_early
             if repair_boundary != 'off':
@@ -638,6 +654,59 @@ class LosslessLoopSpecExecutor:
                 second_loop=repair_second,
                 continuation=repair_continuation,
                 min_gain=float(os.environ.get('LOOPSPEC_RAVEN_ORDINARY_REPAIR_MIN_GAIN', str(repair_gain))))
+        ouro_boundary_mode = os.environ.get('LOOPSPEC_OURO_BOUNDARY_REPAIR', 'off')
+        if ouro_boundary_mode not in ('off', 'audit', 'heads', 'tails'):
+            raise ValueError('Ouro boundary repair must be off/audit/heads/tails')
+        if ouro_boundary_mode != 'off':
+            # Extra inputs run the existing ordinary causal graph, never a
+            # second target path. Keep this experiment isolated from snapshots,
+            # broad repair forests, parking and independent block/private work.
+            if (not self.ouro_causal_wide or not self.ordinary_causal_active
+                    or not self.echo_ordinary_q1_topk or sampling is not None
+                    or self.schedule.step_size != 1 or repair_second is None
+                    or getattr(graph_runner, 'ouro_joint_core', None) is None
+                    or echo_q1_block_consume or echo_q2_tree_prefetch
+                    or self.ordinary_two_cycle or self.ordinary_patch_batches
+                    or self.ordinary_coalesced_passes or self._ordinary_conflict is not None
+                    or self._ordinary_repair is not None
+                    or int(os.environ.get('LOOPSPEC_RAVEN_PRIVATE_STAIRCASE_CYCLES', '0'))
+                    or os.environ.get('LOOPSPEC_OURO_Q1_STATE_REUSE', 'off') != 'off'
+                    or int(os.environ.get('LOOPSPEC_OURO_ROOT_REPAIR_ROWS', '0'))
+                    or int(os.environ.get('LOOPSPEC_Q1_TREE_NATIVE_TAIL_STEPS', '0'))
+                    or os.environ.get('LOOPSPEC_Q1_TREE_BONUS_PROBE', '0') == '1'):
+                raise ValueError('Ouro boundary repair requires greedy always-active joined causal q1 '
+                                 'graphs with K=1 and q2, no block/private/parking/state-cache/repair-forest')
+            from .ouro_boundary_repair import OuroBoundaryRepairPolicy
+            self._ordinary_repair = OuroBoundaryRepairPolicy(
+                stages=self.schedule.stages, step_size=self.schedule.step_size,
+                second_loop=repair_second, mode=ouro_boundary_mode,
+                scope=os.environ.get('LOOPSPEC_OURO_BOUNDARY_REPAIR_SCOPE', 'frontier'),
+                min_gain=float(os.environ.get('LOOPSPEC_OURO_BOUNDARY_REPAIR_MIN_GAIN', '0.0125')))
+        final_gain_mode = os.environ.get('LOOPSPEC_ORDINARY_REPAIR_FINAL_GAIN', 'off')
+        if final_gain_mode != 'off':
+            if self._ordinary_repair is None:
+                raise ValueError('FINAL gain requires an existing supported ordinary repair policy')
+            self._ordinary_repair.configure_final_gain(final_gain_mode,
+                warmup=int(os.environ.get('LOOPSPEC_ORDINARY_REPAIR_FINAL_WARMUP', '8')),
+                probe_interval=int(os.environ.get('LOOPSPEC_ORDINARY_REPAIR_FINAL_PROBE', '8')),
+                prior_count=int(os.environ.get('LOOPSPEC_ORDINARY_REPAIR_FINAL_PRIOR', '8')))
+        head_mode = os.environ.get('LOOPSPEC_ORDINARY_REPAIR_HEAD', 'off')
+        if head_mode != 'off':
+            if (self._ordinary_repair is None or not self.ordinary_causal_active
+                    or graph_runner.model_runner.model.spec.family != 'raven'
+                    or echo_q1_block_consume or self.ordinary_two_cycle
+                    or self.ordinary_patch_batches or self.ordinary_coalesced_passes):
+                raise ValueError('specific repair heads require the unpatched Raven ordinary causal wavefront')
+            from .repair_head_admission import RepairMarginalCosts
+            from .repair_marginal_probe import marginal_identity
+            profile_path = os.environ.get('LOOPSPEC_ORDINARY_REPAIR_MARGIN_PROFILE')
+            costs = None if not profile_path else RepairMarginalCosts(
+                json.loads(Path(profile_path).read_text()),
+                identity=marginal_identity(graph_runner,self.schedule.step_size))
+            self._ordinary_repair.configure_head_admission(head_mode,costs=costs,
+                margin=float(os.environ.get('LOOPSPEC_ORDINARY_REPAIR_MARGIN', '.10')),
+                probe_interval=int(os.environ.get('LOOPSPEC_ORDINARY_REPAIR_HEAD_PROBE', '8')),
+                keep_records=os.environ.get('LOOPSPEC_ORDINARY_REPAIR_HEAD_RECORDS','0') == '1')
         self._ordinary_profiler = None
         self._ordinary_profile_dir = os.environ.get('LOOPSPEC_ORDINARY_DECODE_PROFILE', '') if max_new_tokens >= 64 else ''
         if os.environ.get("LOOPSPEC_RAVEN_ORDINARY_CORE_K", "0") == "1" and (
@@ -1036,6 +1105,33 @@ class LosslessLoopSpecExecutor:
         self._tree_ancestor_counts = dict(checked=0, conflict_skipped=0, pending_block_skipped=0,
             unconfirmed_skipped=0, agreeing_edges=0, conflicting_edges=0, unknown_edges=0)
         self._tree_structure_enabled = os.environ.get('LOOPSPEC_Q1_TREE_STRUCTURE_LEDGER', '0') == '1'
+        self._tree_cost_admission = None
+        tree_cost_mode = os.environ.get('LOOPSPEC_RAVEN_TREE_COST_ADMISSION', 'off')
+        if tree_cost_mode not in ('off', 'audit', 'net'):
+            raise ValueError('measured tree admission must be off/audit/net')
+        if tree_cost_mode != 'off':
+            joint = getattr(graph_runner, 'raven_joint_core', None)
+            if (sampling is not None or not self.echo_q1_tree or not self.ordinary_causal_active
+                    or joint is None or joint.mode != 'joined' or getattr(joint, 'cycle', None) is None
+                    or self._tree_root_policy == 'birth' or echo_q1_block_commit or echo_q1_block_consume
+                    or self._joint_tree_budget_mode != 'off' or self._q1_tree_bonus_probe
+                    or self._q1_tree_native_tail_steps or self._q1_tree_anchor_mode != 'off'
+                    or os.environ.get('LOOPSPEC_RAVEN_TREE_COST_DIR')
+                    or self.echo_q1_tree_early_launch or self._q1_tree_budget is not None
+                    or os.environ.get('LOOPSPEC_Q1_TREE_FINAL_YIELD_BUDGET', 'off') != 'off'):
+                raise ValueError('tree cost admission requires deferred Raven joined causal K trees without rollouts/diagnostics')
+            from .tree_cost_admission import TreeCostAdmission
+            from .raven_tree_cost_probe import cost_identity
+            profile_path = os.environ.get('LOOPSPEC_RAVEN_TREE_COST_PROFILE')
+            if not profile_path:
+                raise ValueError('measured tree admission requires an explicit cost profile')
+            self._tree_cost_admission = TreeCostAdmission(json.loads(Path(profile_path).read_text()),
+                identity=cost_identity(graph_runner, self.schedule.step_size), mode=tree_cost_mode,
+                reward=os.environ.get('LOOPSPEC_RAVEN_TREE_COST_REWARD', 'row_share'),
+                stages=self.schedule.stages, step_size=self.schedule.step_size,
+                warmup=int(os.environ.get('LOOPSPEC_RAVEN_TREE_COST_WARMUP', '8')),
+                probe_interval=int(os.environ.get('LOOPSPEC_RAVEN_TREE_COST_PROBE_INTERVAL', '8')),
+                margin=float(os.environ.get('LOOPSPEC_RAVEN_TREE_COST_MARGIN', '0.10')))
         final_yield_mode = os.environ.get('LOOPSPEC_Q1_TREE_FINAL_YIELD_BUDGET', 'off')
         if final_yield_mode not in ('off', 'cap'):
             raise ValueError('FINAL-yield budget must be off/cap')
@@ -1053,9 +1149,10 @@ class LosslessLoopSpecExecutor:
         self._tree_survival = (TreeSurvivalLedger(
             keep_records=os.environ.get("LOOPSPEC_Q1_TREE_SURVIVAL_RECORDS", "0") == "1",
             collect_structure=self._tree_structure_enabled,
-            on_settled=(self._q1_final_yield_budget.settled if self._q1_final_yield_budget else None))
+            on_settled=self._settled_tree_admission)
             if self.echo_q1_tree and (self._tree_structure_enabled
                 or self._q1_final_yield_budget is not None
+                or self._tree_cost_admission is not None
                 or os.environ.get("LOOPSPEC_Q1_TREE_SURVIVAL_LEDGER", "0") == "1") else None)
         self._tree_cohort_evidence = {}
         self._q1_row_pruner = None
@@ -1229,18 +1326,29 @@ class LosslessLoopSpecExecutor:
                 profile=os.environ.get('LOOPSPEC_RAVEN_Q1_SIBLING_PROFILE', '0') == '1')
             self.request.q1_sibling_cache = self._q1_sibling_cache
         self._q1_state_reuse = None
-        state_reuse_mode = os.environ.get('LOOPSPEC_RAVEN_Q1_STATE_REUSE', 'off')
+        state_family = graph_runner.model_runner.model.spec.family
+        state_namespace = 'LOOPSPEC_OURO_Q1_STATE_' if state_family == 'ouro' else 'LOOPSPEC_RAVEN_Q1_STATE_'
+        self._q1_state_consumers = os.environ.get(state_namespace + 'CONSUMERS', 'all')
+        if self._q1_state_consumers not in ('all', 'final', 'q2_final'):
+            raise ValueError('q1 state consumers must be all/final/q2_final')
+        state_reuse_mode = os.environ.get(state_namespace + 'REUSE', 'off')
         if state_reuse_mode not in ('off', 'store', 'reuse'):
             raise ValueError('q1 state reuse must be off/store/reuse')
         if state_reuse_mode != 'off':
+            tree_supported = (bool(getattr(graph_runner, 'ouro_joint_core', None))
+                              if state_family == 'ouro' else getattr(graph_runner, 'raven_q1_tree_parallel', False))
             if (not self.ordinary_causal_active or not self.q1_tree_cache_only
-                    or not getattr(graph_runner, 'raven_q1_tree_parallel', False)
+                    or not tree_supported
                     or sampling is not None or echo_q1_block_consume
                     or self.ordinary_two_cycle or self._q1_tree_bonus_probe
                     or self._q1_tree_native_tail_steps
                     or self.ordinary_patch_batches or self.ordinary_coalesced_passes
                     or int(os.environ.get('LOOPSPEC_RAVEN_PRIVATE_STAIRCASE_CYCLES', '0'))):
-                raise ValueError('q1 state reuse requires native greedy Raven tree/ordinary causal roles')
+                raise ValueError('q1 state reuse requires native greedy joined/parallel tree and ordinary causal roles')
+            if state_family == 'ouro' and (self.schedule.step_size != 1
+                    or self.request.has_pre_attention or self.request.has_post_attention
+                    or graph_runner.recurrent_injected_bank is not None):
+                raise ValueError('Ouro q1 state reuse requires K1 and attention-free pre/post')
             if self._q1_sibling_cache is not None and (
                     self._q1_sibling_cache.suffix or self._q1_sibling_cache.chain):
                 raise ValueError('q1 state reuse currently keeps selective sibling heads, not sibling-chain scheduling')
@@ -1248,9 +1356,43 @@ class LosslessLoopSpecExecutor:
             validate_q1_initial_state(graph_runner.model_runner.model.pre_executor)
             self._q1_state_reuse = Q1StateReuse(graph_runner.decode_slots.retain,
                 graph_runner.release_decode_slots, mode=state_reuse_mode,
-                capacity=int(os.environ.get('LOOPSPEC_RAVEN_Q1_STATE_CAPACITY', '8')),
-                ttl=self.schedule.depth + 1)
+                capacity=int(os.environ.get(state_namespace + 'CAPACITY', '8')),
+                per_tree=int(os.environ.get(state_namespace + 'PER_TREE', '0')),
+                ttl=self.schedule.depth + 1,
+                scope=os.environ.get(state_namespace + 'SCOPE', 'tree_offpath' if state_family == 'ouro' else 'all'))
             self.request.q1_state_reuse = self._q1_state_reuse
+        self._ouro_root_repairs = None
+        root_repair_rows = int(os.environ.get('LOOPSPEC_OURO_ROOT_REPAIR_ROWS', '0'))
+        if root_repair_rows not in (0, 1, 2):
+            raise ValueError('Ouro root repair row budget must be zero, one or two')
+        if root_repair_rows:
+            if (state_family != 'ouro' or self._q1_state_reuse is None
+                    or self._q1_state_reuse.scope != 'tree_roots'
+                    or self._q1_state_consumers not in ('final', 'q2_final')
+                    or self._q1_tree_native_tail_steps or self._q1_tree_bonus_probe
+                    or getattr(self, '_q1_root_graft', None) is not None
+                    or getattr(self, '_q1_row_pruner', None) is not None
+                    or getattr(self, '_q1_frontier', None) is not None
+                    or os.environ.get('LOOPSPEC_CAUSAL_GROUP_JOINT', '0') == '1'
+                    or getattr(self, '_tree_structure_enabled', False)):
+                raise ValueError('root repairs require isolated Ouro joined q1 roots-only cache and restricted consumers')
+            from .ouro_root_repairs import OuroRootRepairs
+            self._ouro_root_repairs = OuroRootRepairs(root_repair_rows)
+        self._ouro_final_critical = None
+        final_critical_mode = os.environ.get('LOOPSPEC_OURO_FINAL_CRITICAL', 'off')
+        if final_critical_mode not in ('off', 'audit', 'progress'):
+            raise ValueError('Ouro FINAL critical-path policy must be off/audit/progress')
+        if final_critical_mode != 'off':
+            if (state_family != 'ouro' or not self.ordinary_causal_active
+                    or sampling is not None or echo_q1_block_consume
+                    or self.ordinary_two_cycle or self.ordinary_patch_batches
+                    or self.ordinary_coalesced_passes or self._q1_tree_bonus_probe
+                    or self._q1_tree_native_tail_steps):
+                raise ValueError('Ouro FINAL critical policy requires unpatched greedy ordinary causal wavefront')
+            from .ouro_final_critical import OuroFinalCritical
+            self._ouro_final_critical = OuroFinalCritical(stages=self.schedule.stages,
+                step_size=self.schedule.step_size, mode=final_critical_mode,
+                keep_records=os.environ.get('LOOPSPEC_OURO_FINAL_CRITICAL_RECORDS', '0') == '1')
         self._repair_coverage = None
         if os.environ.get('LOOPSPEC_RAVEN_Q1_REPAIR_COVERAGE', '0') == '1':
             if (not self.echo_q1_tree or not self.ordinary_causal_active
@@ -1569,6 +1711,13 @@ class LosslessLoopSpecExecutor:
             self._q1_tree_coverage['future_admitted'] += 1
         return True
 
+    def _settled_tree_admission(self, cohort):
+        """Ordered FINAL receipts only; no speculative q1 label leakage."""
+        for policy in (getattr(self, '_q1_final_yield_budget', None),
+                       getattr(self, '_tree_cost_admission', None)):
+            if policy is not None:
+                policy.settled(cohort)
+
     def _prepare_tail_bridge(self, lane):
         """One small history/logit draft at a real accepted tail; no GPU work.
 
@@ -1846,7 +1995,7 @@ class LosslessLoopSpecExecutor:
     @torch.inference_mode()
     def launch_prefetch_q1_tree(
         self, lane: PipelineLane, max_accept: int
-    ) -> tuple[EchoQ1Tree, PendingQ1TreeVerification]:
+    ) -> tuple[EchoQ1Tree, PendingQ1TreeVerification] | None:
         """Start q1 tree in the root lane's own birth cycle, without readback."""
         tree_started = time.perf_counter()
         budget = (
@@ -1970,8 +2119,27 @@ class LosslessLoopSpecExecutor:
                 self.request.runner.decode_cuda_graph_runner.q1_tree_graph_width)
         frontier_cohort_id = self._capture_q1_frontier(lane, history_buffer,
             refill_arguments, tree, max_accept=verify_depth)
+        root_repairs = getattr(self, '_ouro_root_repairs', None)
+        if root_repairs is not None:
+            tree = root_repairs.propose(tree, lane,
+                self._tree_known_lanes.get(lane.parent_branch), budget=budget,
+                committed_index=self._tree_committed_length,
+                proposal_stage=self.schedule.proposal_stage)
         if bridge is not None:
             self._q1_tree_coverage['tail_bridge_candidate_nodes'] += tree.node_count
+        cost_admission = getattr(self, '_tree_cost_admission', None)
+        if cost_admission is not None:
+            graph = self.request.runner.decode_cuda_graph_runner
+            normal = self.request._joint_q1_normal_width
+            ordinary = getattr(graph, 'raven_ordinary_core_k', None)
+            choice = cost_admission.decide(normal=normal,
+                tree=graph.q1_tree_graph_width(tree.node_count),
+                prefix=self.request.prefill_len + lane.index,
+                root_k_available=ordinary is not None and normal + 1 in ordinary.shapes)
+            if not choice.launch:
+                # CPU tree preparation is already done, but no graph, state
+                # allocation, KV cursor, ownership or pending task was issued.
+                return None
         reference_state_slots = None
         if (
             (self.request.has_pre_attention or self.request.has_post_attention)
@@ -4367,6 +4535,8 @@ class LosslessLoopSpecExecutor:
     def _remember_completed_q1(self, lane, state, prediction, *, read_bound,
                                roles=(), source='ordinary'):
         cache = self._q1_state_reuse
+        if cache.scope in ('tree_offpath', 'tree_heads', 'tree_roots'):
+            return  # Do not copy ordinary/accepted states that already progress.
         if lane.index < 1 or not lane.q1_topk or not lane.context:
             return
         if lane.context[-1] != lane.token:
@@ -4401,11 +4571,20 @@ class LosslessLoopSpecExecutor:
         from .q1_state_reuse import CompletedQ1State
         cache.add(CompletedQ1State(tuple(lane.context), lane.index, position,
             int(prediction), tuple(lane.q1_topk), graph.recurrent_hidden_bank[state].clone(),
-            graph.recurrent_injected_bank[state].clone(), physical,
+            None if graph.recurrent_injected_bank is None else graph.recurrent_injected_bank[state].clone(), physical,
             self.metrics['pipeline_cycles'] + (source == 'ordinary'), int(read_bound), source))
 
     def _reuse_completed_q1(self, lane):
         cache = self._q1_state_reuse
+        consumers = getattr(self, '_q1_state_consumers', 'all')
+        if consumers != 'all':
+            from .ouro_final_critical import state_consumer_allowed
+            if not state_consumer_allowed(lane, policy=consumers,
+                    committed_index=getattr(self, '_tree_committed_length', None),
+                    committed_context=getattr(self, '_tree_committed_context', ()),
+                    second_stage=getattr(self.schedule, 'second_stage', None)):
+                cache.counts['consumer_scope_skips'] += 1
+                return None
         position = self.request.prefill_len + lane.index
         policy = getattr(self.request, 'q1_final_prefix_policy', None)
         bound = 0 if policy is None else policy.read_bound(lane, input_position=position)
@@ -4434,9 +4613,12 @@ class LosslessLoopSpecExecutor:
             return None
         # Every CPU identity/cursor check precedes state/ownership mutation.
         graph = self.request.runner.decode_cuda_graph_runner
+        if (graph.recurrent_injected_bank is None) != (entry.injected is None):
+            raise RuntimeError('q1 state reuse separate-hidden policy changed')
         slot = self._state_slots.acquire()
         graph.recurrent_hidden_bank[slot].copy_(entry.hidden)
-        graph.recurrent_injected_bank[slot].copy_(entry.injected)
+        if entry.injected is not None:
+            graph.recurrent_injected_bank[slot].copy_(entry.injected)
         cache.installed(entry, lane, steps=self.schedule.step_size)
         for (role, stage, physical), source in zip(entry.roles, sources, strict=True):
             cursor = manager.get_or_create_cursors(role, [stage], [lane.branch], [lane.parent_branch])[0]
@@ -4449,10 +4631,11 @@ class LosslessLoopSpecExecutor:
             cursor.owned_kv_slots.append(physical)
         self._branch_parents[lane.branch] = lane.parent_branch
         cache.counts['install_mapping_bytes'] += len(required) * (position + 1) * mapping.element_size()
-        if os.environ.get('LOOPSPEC_RAVEN_Q1_STATE_CHECK', '0') == '1':
+        if (os.environ.get('LOOPSPEC_RAVEN_Q1_STATE_CHECK', '0') == '1'
+                or os.environ.get('LOOPSPEC_OURO_Q1_STATE_CHECK', '0') == '1'):
             # Diagnostic only: no hot-path synchronizations in measured arms.
             if not (torch.equal(graph.recurrent_hidden_bank[slot], entry.hidden)
-                    and torch.equal(graph.recurrent_injected_bank[slot], entry.injected)):
+                    and (entry.injected is None or torch.equal(graph.recurrent_injected_bank[slot], entry.injected))):
                 raise RuntimeError('q1 state reuse changed endpoint hidden/injected')
             target = manager._branch_nodes[lane.branch]
             for (role, stage, physical), source in zip(entry.roles, sources, strict=True):
@@ -4547,6 +4730,9 @@ class LosslessLoopSpecExecutor:
         native = getattr(self, '_native_q1_wavefront', None)
         if native is not None:
             native.committed(lane)
+        critical = getattr(self, '_ouro_final_critical', None)
+        if critical is not None:
+            critical.committed(lane, cycle=self.metrics['pipeline_cycles'])
         sibling_cache = getattr(self, '_q1_sibling_cache', None)
         repair = getattr(self, '_ordinary_repair', None)
         repair_coverage = getattr(self, '_repair_coverage', None)
@@ -4732,6 +4918,37 @@ class LosslessLoopSpecExecutor:
             },
         )
 
+    def _resume_unlaunched_q1_root(self, lane, active_lanes, cycle, *, ordered_lanes):
+        """Reserve only the root, then restore caller order for result delivery.
+
+        The root is absent from the prepared ordinary cycle, but may precede
+        its other rows in the caller's lane list. Appending its state without
+        remapping every role would hand its hidden/readout to another token.
+        Cached/suspended caller rows are excluded, not reordered or reserved.
+        """
+        extra = self._prepare_cycle([lane], begin=cycle is None)
+        if cycle is None:
+            cycle = extra
+        else:
+            offset = len(active_lanes)
+            for name in ('start_stages', 'end_stages', 'token_ids', 'branch_ids',
+                         'parent_branch_ids', 'state_slots'):
+                getattr(cycle, name).extend(getattr(extra, name))
+            cycle.pre_rows.extend(offset + row for row in extra.pre_rows)
+            cycle.endpoints.update({offset + row: kind for row, kind in extra.endpoints.items()})
+        active_lanes.append(lane)
+        by_id = {id(item): row for row, item in enumerate(active_lanes)}
+        ordered_rows = [by_id[id(item)] for item in ordered_lanes if id(item) in by_id]
+        if (len(by_id) != len(active_lanes) or len(ordered_rows) != len(active_lanes)
+                or len(set(ordered_rows)) != len(active_lanes)):
+            raise RuntimeError('cost fallback ordinary rows differ from caller lanes')
+        if ordered_rows != list(range(len(active_lanes))):
+            cycle, _ = LosslessLoopSpecExecutor._compact_cycle(cycle, ordered_rows)
+            active_lanes[:] = [active_lanes[row] for row in ordered_rows]
+        lane.pending_q1_tree_max_accept = 0
+        self.q1_tree_reused_rows -= 1
+        return cycle
+
     @staticmethod
     def _compact_cycle(
         cycle: _CyclePlan, original_rows: Sequence[int],
@@ -4866,6 +5083,38 @@ class LosslessLoopSpecExecutor:
     def record_ordinary_selected_root(self, selected, final_ready):
         if self._ordinary_wait_audit is not None:
             self._ordinary_wait_audit.selected(selected, self.metrics['pipeline_cycles'], final_ready)
+
+    def _valid_ouro_final_successor(self, lane, parent, final_ready):
+        if (lane.state is None or lane.stage < self.schedule.step_size
+                or lane.stage % self.schedule.step_size or lane.prefetched_q1 is not None
+                or lane.pending_q1_tree_max_accept or lane.q1_repair_parked
+                or lane.parent_branch != parent.branch):
+            return False
+        manager = self.request.branch_manager
+        node = manager._branch_nodes.get(lane.branch)
+        if node is None or self._branch_parents.get(lane.branch) != parent.branch:
+            return False
+        completed = self.schedule.stages if final_ready else lane.stage
+        position = self.request.prefill_len + lane.index
+        for stage in range(completed):
+            cursor = node.core_cursors.get(stage)
+            if (cursor is None or cursor.seq_len != position + 1
+                    or cursor.pending_parent_req_pool_idx is not None):
+                return False
+        return True
+
+    def select_critical_final_successor(self, parent, result, selected, rows, final_ready):
+        critical = getattr(self, '_ouro_final_critical', None)
+        if critical is None:
+            return selected
+        return critical.choose(parent, result.prediction, selected, rows,
+            final_ready, self._valid_ouro_final_successor)
+
+    def record_critical_final_successor(self, parent, result, selected, rows, final_ready):
+        critical = getattr(self, '_ouro_final_critical', None)
+        if critical is not None:
+            critical.selected(parent, result, selected, rows, final_ready=final_ready,
+                cycle=self.metrics['pipeline_cycles'], cache=getattr(self, '_q1_state_reuse', None))
 
     def _patch_ordinary_cohort(self, lanes, cycle):
         if (not getattr(self, 'ordinary_patch_batches', 0)
@@ -5376,7 +5625,13 @@ class LosslessLoopSpecExecutor:
                 launched_tree = self.launch_prefetch_q1_tree(
                     lane, lane.pending_q1_tree_max_accept
                 )
-            self.q1_tree_overlap_cycles += bool(active_lanes)
+                if launched_tree is None:
+                    # Rejoin the ordinary cycle exactly once. Existing cycle
+                    # state reservations remain valid; reserve ONLY this root.
+                    cycle = self._resume_unlaunched_q1_root(
+                        lane, active_lanes, cycle, ordered_lanes=lanes)
+                    tree_lanes = []
+            self.q1_tree_overlap_cycles += bool(active_lanes) and launched_tree is not None
         if role_started is not None:
             # Mark the role window after private work has been queued, but
             # after cycle planning so that those kernels cannot drain during
@@ -6415,6 +6670,9 @@ class LosslessLoopSpecExecutor:
                 sibling_cache.close()
         if getattr(self, '_q1_state_reuse', None) is not None:
             self._q1_state_reuse.retain(lanes, self.metrics['pipeline_cycles'])
+        critical = getattr(self, '_ouro_final_critical', None)
+        if critical is not None:
+            critical.retain(lanes)
         ordinary_two = getattr(self, "_ordinary_two", None)
         conflict = getattr(self, '_ordinary_conflict', None)
         if conflict is not None:
@@ -6533,6 +6791,8 @@ class LosslessLoopSpecExecutor:
             self._ordinary_profiler = None
             self._ordinary_profile_dir = ''
         result = dict(self.metrics)
+        if getattr(self, '_tree_cost_admission', None) is not None:
+            result.update(self._tree_cost_admission.metrics())
         graph = getattr(getattr(self.request, 'runner', None), 'decode_cuda_graph_runner', None)
         grouped = getattr(graph, 'causal_group_attn_backend', None)
         if grouped is not None:
@@ -6567,6 +6827,12 @@ class LosslessLoopSpecExecutor:
             result.update(self._q1_state_reuse.metrics())
             result['q1_state_reuse_shared_leases'] = sum(
                 self.request.runner.decode_cuda_graph_runner.decode_slots.shared_refs.values())
+        critical = getattr(self, '_ouro_final_critical', None)
+        if critical is not None:
+            result.update(critical.metrics())
+        root_repairs = getattr(self, '_ouro_root_repairs', None)
+        if root_repairs is not None:
+            result.update(root_repairs.metrics())
         if getattr(self, '_q1_row_pruner', None) is not None:
             result.update(self._q1_row_pruner.metrics())
         if getattr(self, '_repair_coverage', None) is not None:

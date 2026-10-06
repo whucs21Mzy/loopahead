@@ -55,6 +55,18 @@ class OuroJointCoreGraphs(RavenJointCoreGraphs):
                 raise ValueError('run RoPE core diagnostic separately')
             from .ouro_rope_core_probe import OuroRopeCoreProbe
             self.projection_probe = OuroRopeCoreProbe(self,rope_directory)
+        norm_directory = os.environ.get('LOOPSPEC_OURO_NORM_CORE_PROBE_DIR')
+        if norm_directory:
+            if probe_directory or projection_directory or qkv_directory or rope_directory:
+                raise ValueError('run norm core diagnostic separately')
+            from .ouro_norm_core_probe import OuroNormCoreProbe
+            self.projection_probe = OuroNormCoreProbe(self, norm_directory)
+        thinking_kernel_directory = os.environ.get('LOOPSPEC_OURO_THINKING_KERNEL_PROBE_DIR')
+        if thinking_kernel_directory:
+            if probe_directory or projection_directory or qkv_directory or rope_directory or norm_directory:
+                raise ValueError('run Thinking projection/core diagnostic separately')
+            from .ouro_thinking_kernel_probe import OuroThinkingKernelProbe
+            self.projection_probe = OuroThinkingKernelProbe(self, thinking_kernel_directory)
 
     @staticmethod
     def _flag(name):

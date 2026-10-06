@@ -24,28 +24,67 @@ export TOKENIZERS_PARALLELISM=false OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
 
 新服务器先按 [跨服务器环境说明](/data/mazy/ECHO_loopspec/LOOPSPEC/docs/cross_server_reproduction.md) 配置，不复制旧 `.venv`。以下路径、卡号和结果目录均可调整；模型权重及原始结果不随 GitHub 代码上传。
 
-## 当前总览
+## 当前复测配置与优化候选
 
-| 模型 | 目标 S / K / q2 | 树节点 / 深度 / 门槛 | SGLang AR tok/s | LoopSpec tok/s | 融合 tok/s | 融合 / LoopSpec | LoopSpec → 融合周期 | 状态与统计范围 |
-|---|---|---|---:|---:|---:|---:|---|---|
-| Ouro-1.4B | 4 / 1 / 2 | 8 / 6 / 2 | 48.05 | 154.84 | 171.45 | 1.107× 同提示 | 4,882 → 3,282 | 本轮速度领先候选；GPU 7，8 提示 × 2 轮，cap 1024，仅 8/16 完整 ID 匹配 |
-| Ouro-2.6B | 4 / 1 / 2 | 8 / 6 / 2 | 23.36 | 80.52 | 96.02 | 1.193× 同提示 | 3,910 → 2,758 | 本轮速度领先候选；GPU 8，排除玻璃题复读后 14 请求，仅 6/14 完整 ID 匹配 |
-| huginn-0125 | 32 / 8 / 16 | 8 / 6 / 2 | 最佳记录未同测 | 19.67 | 24.74 | 1.258× | 2,276 → 1,688 | 当前推荐；GPU 5，官方聊天，4 提示 × 2 轮，cap 256 |
-| Raven-Llama-3.2 | 32 / 8 / 16 | 8 / 6 / 2 | 19.83 | 64.47 | 85.90 | 1.332× | 1,262 → 804 | 当前推荐；GPU 7，排除 pencil 复读后 3 提示 × 2 轮，cap 256 |
-| Recurrent-OLMo-2-0425-train-recurrence-32 | 32 / 4 / 16 | 8 / 6 / 3 | 20.10 | 100.07 | 105.64 | 1.056× | 804 → 658 | 当前推荐；GPU 9，排除 pipeline 复读后 3 提示 × 2 轮，cap 256 |
-| Recurrent-TinyLlama-3T-train-recurrence-32 | 32 / 8 / 16 | 8 / 6 / 2 | 17.77 | 61.58 | 96.41 | 1.566× | 1,434 → 749 | 满血适配配置；GPU 8，排除 pipeline 复读后 3 提示 × 1 轮，cap 512 |
-| Ouro-1.4B-Thinking | 4 / 1 / 2 | 8 / 6 / 2 | 39.36 | 122.32 | 139.22 | 1.138× 同提示 | 15,038 → 11,068 | 完整执行路径的显式 profile；GPU 3，8 提示 × 2 轮，cap 1536，仅 2/16 完整 ID 匹配 |
-| Ouro-2.6B-Thinking | 4 / 1 / 2 | 8 / 6 / 2 | 本轮未同测 | 74.89 | 88.86 | 1.187× 同提示 | 12,706 → 10,156 | 完整执行路径的显式 profile；GPU 2，8 提示 × 2 轮，cap 1536，仅 2/16 完整 ID 匹配 |
+后续四类瓶颈的分离优化与候选开关见 [修复准入与 core 工作优化](/data/mazy/ECHO_loopspec/LOOPSPEC/docs/model_bottleneck_optimizations_20261006.md)。短测失败或只减少计算量的候选不覆盖下表长测推荐；Raven heads 缓存接线修复另有记录。
 
-本轮 Ouro 更新使用同 kernel LoopSpec 作为表内基线，原 kernel 基线另列在各小节；上述同提示速度比均不是全面无损增益，总周期也受不同输出长度影响。具体配对子集、8/16 节点和深度 14 对照见 [四模型预算报告](/data/mazy/ECHO_loopspec/LOOPSPEC/docs/ouro_family_budget_benchmark_20261005.md)。新 8 节点候选由通用入口的显式 arm 应用，旧配置文件及 wrapper 的 16 节点默认未自动修改。
+按最终提交等待校准的新修复准入见 [关键 FINAL 收益准入](/data/mazy/ECHO_loopspec/LOOPSPEC/docs/repair_final_gain_20261006.md)。修正版 Huginn 正反序均为 core 行减少、周期增加，默认保持 off；Llama 初版只改善旧修复开启对照，未替换 repair-off 推荐。
 
-正常 EOS 推荐配置的剩余验证已经以“q1 树状态进入普通因果宽批次，再按父级 FINAL 连续提交”为主，不把昂贵的独立 TARGET_VERIFY 块路径当作默认。保留 CUDA graph、普通流水波前以及模型自身的完整循环验证。
+后续 [具体修复头与真实批宽成本](/data/mazy/ECHO_loopspec/LOOPSPEC/docs/repair_head_marginal_cost_20261006.md)已完成 Huginn 固定状态探针和 GPU 8／5 正反序 cap 256 对照：控制 24.751 tok/s、844 周期，头保护 24.746、846，叠加成本 24.675、851；全部完整 ID 一致。普通 K 图的单行边际中位数仅 0.0809 ms，不能以删行代替保住关键领先。新 HEAD／FINAL 准入默认仍 off，不替换下方模型最佳配置。
+
+本表更新至 2026-10-06 的有效测量。正反序都有结果的四个模型，tok/s 使用两次运行合计 tokens／seconds，周期也合计两次运行，**不挑最高单次**；其余为所列单次运行中的两轮合计。更优候选已进入索引，但未自动改写部署默认。历史 AR 和旧筛选成绩留在各模型小节，不拼入本轮对照。
+
+| 模型 | S / K / q2 | 树节点 / 深度 / 门槛 | 显式配置或 arm | LoopSpec tok/s | 融合 tok/s | 同提示速度比 | LoopSpec → 融合周期 | 实测范围与边界 |
+|---|---|---|---|---:|---:|---:|---|---|
+| Ouro-1.4B | 4 / 1 / 2 | 8 / 6 / 2 | cover＋`fusion_norm_qkv64_narrow` | 159.15 | 181.98 | 1.143× | 9,764 → 6,564 | GPU 2，cap 1024，正反序共 32 请求；与 LoopSpec 完整 ID 16/32 匹配，算子候选相对融合控制 32/32 匹配 |
+| Ouro-2.6B | 4 / 1 / 2 | 8 / 6 / 2 | b2＋`fusion_norm_qkv64_narrow` | 81.52 | 99.44 | 1.220× | 3,910 → 2,758 | GPU 3，cap 1024，排除玻璃题后 14 主请求；与 LoopSpec 完整 ID 6/16 匹配，算子候选相对控制 16/16 匹配；b2 尚未独立反序 |
+| huginn-0125 | 32 / 8 / 16 | 8 / 6 / 2 | `raven_huginn_best.json`，成本门控 off | 19.49 | 24.57 | 1.261× | 2,716 → 1,998 | GPU 1，cap 512，官方聊天，8 请求全部 ID 匹配；net 无收益，保留原策略；旧 cap 256 记录为 24.74 |
+| Raven-Llama-3.2 | 32 / 8 / 16 | 8 / 6 / 2 | `raven_llama_repair_lean.json` | 64.44 | 105.91 | 1.644× | 2,496 → 1,280 | GPU 0，cap 512，正反序主子集共 8 请求；全部 16 请求 ID 匹配；base 输出仍含模板化 Q/A 与答题错误 |
+| Recurrent-OLMo-2-0425-train-recurrence-32 | 32 / 4 / 16 | 8 / 6 / 3 | `raven_olmo_s32_k4.json`＋`fusion_cost_net` | 100.45 | 113.30 | 1.128× | 2,656 → 1,728 | GPU 0，cap 512，正反序主子集共 12 请求；全部 16 请求 ID 匹配；需本模型／设备的独立成本表，默认仍 off |
+| Recurrent-TinyLlama-3T-train-recurrence-32 | 32 / 8 / 16 | 8 / 6 / 2 | `raven_tinyllama_repair_lean.json` | 61.82 | 97.50 | 1.577× | 5,736 → 3,036 | GPU 1，cap 512，正反序主子集共 12 请求；全部 16 请求 ID 匹配；相比原融合行数下降、周期略增 |
+| Ouro-1.4B-Thinking | 4 / 1 / 2 | 8 / 6 / 2 | `fusion_norm_both` | 129.85 | 146.33 | 1.127× | 15,038 → 11,068 | GPU 9，cap 1536，16 请求；相对融合控制 ID 16/16 相同，相对 LoopSpec 仅 2/16；全部正常 EOS |
+| Ouro-2.6B-Thinking | 4 / 1 / 2 | 8 / 6 / 2 | `fusion_norm_qkv64_narrow` | 71.84，仅同 norm | 86.49 | 待同 QKV 基线 | 12,706 → 10,156 | GPU 3，cap 1536，16 请求；相对控制 ID 16/16 相同，相对 LoopSpec 仅 2/16；14 EOS／2 到 cap，旧 GPU 2 的 88.86 不与本轮排名 |
+
+Ouro 表内算法速度比均为同提示比，不是全面无损加速；输出 token 数可能不同。基础两模型给 LoopSpec 共享相同 norm／QKV，Thinking-1.4B 共享 norm；Thinking-2.6B 本轮没有同 QKV LoopSpec 臂，故不把 86.49／71.84 写成纯算法增益。其同 norm 的受控比较为 85.89／71.84，约 1.196×，仍存在输出漂移。
+
+Raven-Llama／TinyLlama 优先复测显式 lean preset，而不是继续继承低收益额外修复。OLMo net 和 Ouro 算子组合仍是小范围实验候选：前者只减少少量周期，后者不改变周期／core 行，不能宣称已获得稳定的块级数倍增益。完整设置与指令见下方；依据见 [修复消融](/data/mazy/ECHO_loopspec/LOOPSPEC/docs/raven_repair_thinking_boundary_20261006.md)、[成本与算子](/data/mazy/ECHO_loopspec/LOOPSPEC/docs/cost_admission_base_operators_20261006.md)、[Thinking 算子](/data/mazy/ECHO_loopspec/LOOPSPEC/docs/ouro_thinking_core_20261006.md)。
+
+八模型的结构、q1→FINAL 兑现、额外 core 工作及下一步优先级见 [交叉适配检查](/data/mazy/ECHO_loopspec/LOOPSPEC/docs/eight_model_cross_audit_20261006.md)。正常 EOS 配置的剩余验证以“q1 树状态进入普通因果宽批次，再按父级 FINAL 连续提交”为主，保留 CUDA graph 和完整目标循环；不重新启用昂贵的独立 TARGET_VERIFY 块路径。旧 wrapper 的 16 节点和 Thinking launcher 的 `fusion_previous` 默认均未改动。
 
 ## Ouro-1.4B
 
-记录键：`ouro14-s4-k1-tree8-cover-screen`。状态：本轮合计吞吐领先的显式实验候选，非全局或全面无损最优；旧 realization wrapper 的默认 16 节点没有被自动改写。
+记录键：`ouro14-s4-k1-tree8-cover-norm-qkv64`。状态：当前优先复测的显式速度候选，非全局或全面无损最优；旧 realization wrapper 的默认 16 节点没有被自动改写。
 
-### 当前配置和吞吐
+### 最新算子候选与复测
+
+2026-10-06，GPU 2、官方模板、正常 EOS、cap 1024，正反序各 8 提示 × 2 轮。保持下方 cover 树及全部普通波前设置，仅启用 norm `both`＋QKV-only N64／1..16 行／single-pass／split-K=1；宽度外回退原生投影。不要把更快但有 split-K 漂移的 `balanced` 当成本候选。
+
+合计吞吐 181.98 tok/s，同算子 LoopSpec 159.15；合计周期 9,764→6,564。候选正反序为 181.12／182.85，首尾四个相同融合控制合计 179.14，算子增益约 1.59%。单次正序候选略低于首端控制 181.40，收益未完成广泛随机化确认。两次每次融合均为 3,824 decode tokens、3,282 周期、26,186 有效 core 行；相对融合控制 32/32 完整 ID 一致，相对 LoopSpec 仅 16/32。
+
+最新同算子、完整输出相同的 16/32 配对子集合计 2,908 decode tokens：161.86→201.98 tok/s、3,508→2,244 周期，约 1.248×。这解释了局部近 200 的记录，但不能写成全部提示达到 200 或全面无损。
+
+```sh
+.venv/bin/python scripts/benchmark_ouro_base_operators.py \
+  --model models/Ouro-1.4B --tree-policy model-best --gpu 2 \
+  --root results/recheck_ouro14_norm_qkv64_v1 \
+  --cap 1024 --rounds 2 --context-length 4096 \
+  --arms loopspec_norm_qkv,fusion_reference,fusion_norm_qkv64_narrow,fusion_reference_repeat
+```
+
+反序使用新目录并加 `--reverse`。入口自动保留 `loopspec_kernels`；`model-best` 对 1.4B 选择 cover，不增加草稿预算。显式算子设置为：
+
+```sh
+LOOPSPEC_OURO_NORM_FUSION=both
+LOOPSPEC_OURO_PROJECTION_KERNEL=qkv
+LOOPSPEC_OURO_PROJECTION_BLOCK_COLS=64
+LOOPSPEC_OURO_PROJECTION_MIN_ROWS=1
+LOOPSPEC_OURO_PROJECTION_MAX_ROWS=16
+LOOPSPEC_OURO_QKV_SINGLE_PASS=1
+```
+
+这些设置由所选 arm 应用；仅选择旧 `fusion8_d6_cover` 不会自动开启。证据：[正序](/data/mazy/ECHO_loopspec/LOOPSPEC/results/cost_operator_transfer_20261006_v1/ouro14_eval/core_comparison.json)、[反序](/data/mazy/ECHO_loopspec/LOOPSPEC/results/cost_operator_transfer_20261006_v1/ouro14_eval_reverse/core_comparison.json)、[候选完整文本](/data/mazy/ECHO_loopspec/LOOPSPEC/results/cost_operator_transfer_20261006_v1/ouro14_eval_reverse/fusion_norm_qkv64_narrow_outputs.txt)、[完整 IDs](/data/mazy/ECHO_loopspec/LOOPSPEC/results/cost_operator_transfer_20261006_v1/ouro14_eval_reverse/fusion_norm_qkv64_narrow_outputs.json)。原 `ouro14-s4-k1-tree8-cover-screen` 保留作以下预算及 AR 参考，不能把跨卡差值算作算子贡献。
+
+### 树设置与上一轮三路参考
 
 2026-10-05，卡 7，官方模板、正常 EOS、8 提示 × 2 轮、cap 1024。`S=4, K=1, q2=2`；8 节点、深度 6、门槛 2、reserve 2、warmup 0、history support 1；q1 更新，suffix backoff 1、breadth 4、q1 priority 1，捕获桶 `1,4,8`。普通因果宽波前、joined core 和 inline pre/post 开启，独立目标块路径与 bonus probe 关闭。
 
@@ -60,7 +99,7 @@ export TOKENIZERS_PARALLELISM=false OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
 
 按场景看，mixed 更适合 `fusion8_d6_b2`（172.38），arithmetic 更适合 `fusion8_d6_cover`（177.19）。参考策略 suffix backoff 2、breadth 2、q1 priority 0；不能只用合计排名确定通用最优。基础模型的房屋和玻璃题仍存在原生答题错误。
 
-### 当前复测与输出
+### 预算筛选入口和历史输出
 
 ```sh
 .venv/bin/python scripts/benchmark_ouro_family.py \
@@ -119,9 +158,27 @@ runner 的臂筛选始终保留 `loopspec_rope_kv` 对照。主要比较臂为 `
 
 ## Ouro-2.6B
 
-记录键：`ouro26-s4-k1-tree8-b2-screen`。状态：本轮正常 EOS 合计吞吐领先候选，存在完整输出漂移；旧 16 节点深度 14 仅保留为历史。
+记录键：`ouro26-s4-k1-tree8-b2-norm-qkv64`。状态：当前优先复测的显式速度候选，存在完整输出漂移；b2 算子组合尚未独立反序。
 
-### 当前配置和吞吐
+### 最新算子候选与复测
+
+2026-10-06，GPU 3、官方模板、正常 EOS、cap 1024、8 提示 × 2 轮。保持 **b2** 的 suffix backoff 2／breadth 2／q1 priority 0，叠加与 1.4B 小节相同的 norm `both`＋窄 QKV N64。不是将本轮仅用于隔离算子的 cover 树当作 2.6B 最佳。
+
+所有臂统一排除玻璃题，主子集 14 请求。相同融合控制／组合／控制复测为 96.61／99.44／98.01 tok/s，首尾控制合计 97.30，组合约 +2.20%；同算子 LoopSpec 81.52。融合各 3,000 decode tokens、2,758 周期、17,452 core 行，算子没有额外减少周期；LoopSpec 为 3,436 tokens、3,910 周期。候选相对控制全部 16 请求 ID 一致，相对 LoopSpec 仅 6/16；1.220× 仅是同提示比。
+
+同算子、完整 ID 相同的六请求仅 246 decode tokens：91.65→111.21 tok/s、288→222 周期，约 1.213×；样本太短，不能代替全部长回答成绩。
+
+```sh
+.venv/bin/python scripts/benchmark_ouro_base_operators.py \
+  --model models/Ouro-2.6B --tree-policy model-best --gpu 3 \
+  --root results/recheck_ouro26_b2_norm_qkv64_v1 \
+  --cap 1024 --rounds 2 --context-length 4096 \
+  --arms loopspec_norm_qkv,fusion_reference,fusion_norm_qkv64_narrow,fusion_reference_repeat
+```
+
+`model-best` 对 2.6B 自动选择 b2；下一次反序用新目录加 `--reverse`。证据：[同次对照](/data/mazy/ECHO_loopspec/LOOPSPEC/results/cost_operator_transfer_20261006_v1/ouro26_b2_eval/core_comparison.json)、[完整文本](/data/mazy/ECHO_loopspec/LOOPSPEC/results/cost_operator_transfer_20261006_v1/ouro26_b2_eval/fusion_norm_qkv64_narrow_outputs.txt)、[完整 IDs](/data/mazy/ECHO_loopspec/LOOPSPEC/results/cost_operator_transfer_20261006_v1/ouro26_b2_eval/fusion_norm_qkv64_narrow_outputs.json)。原 `ouro26-s4-k1-tree8-b2-screen` 的 96.02 及同次 AR 保留在下方，跨卡绝对差值不当作受控收益。
+
+### 树设置与上一轮三路参考
 
 `S=4, K=1, q2=2`，8 节点、深度 6、门槛 2、reserve 2、warmup 0、history support 1；q1 更新，suffix backoff 2、breadth 2、q1 priority 0，捕获桶 `1,4,8`。普通宽波前和 joined core/inline pre/post 开启，独立目标块和 bonus probe 关闭；48 层物理 core 的完整模型不缩减循环。
 
@@ -136,7 +193,7 @@ runner 的臂筛选始终保留 `loopspec_rope_kv` 对照。主要比较臂为 `
 
 合计同提示为 1.193×；decode tokens 从 3,436 变为 3,000。仅 6/14 请求完整 ID 匹配，匹配子集只有 246 decode tokens：90.17 → 106.34 tok/s、288 → 222 周期，不足以代表全部长回答。16 节点参考合计 91.89，比 8 节点慢。基线仍有答题错误，不能将排除复读理解为答题正确。
 
-### 当前复测与输出
+### 预算筛选入口和历史输出
 
 ```sh
 .venv/bin/python scripts/benchmark_ouro_family.py \
@@ -200,6 +257,14 @@ Ouro-1.4B 旧版强制 3k 测速中的 mixed 191.3–195.7 / arithmetic 248.6–
 
 记录键：`huginn-s32-k8-tree8-q16`。状态：当前显式推荐；不是 q2=24 的历史策略，也不是全局默认承诺。
 
+### 最新同配置复核
+
+2026-10-06，GPU 1、官方聊天、正常 EOS、cap 512、4 提示 × 2 轮，2,308 decode tokens，不剔除提示。同 kernel LoopSpec 19.49、融合控制 24.57、控制复测 24.44 tok/s；周期 2,716→1,998，core 行 88,576→143,072。全部八条 ID 与 LoopSpec 一致，但 pencil 题仍答错 17×23；速度不代表准确率。
+
+实际成本 net 为 24.41 tok/s、2,000 周期，没有改善；保持 `LOOPSPEC_RAVEN_TREE_COST_ADMISSION=off`。不能因 OLMo 有小幅收益就把它的成本表或门控搬来。下方 cap 256 的 24.74 是不同长度／GPU 的历史参考，并非本轮“退化”或同条件排名。
+
+按下方三路命令改成 `--cap 512`、新结果目录即可复测该配置；复现成本消融使用 [成本报告中的双阶段校准指令](/data/mazy/ECHO_loopspec/LOOPSPEC/docs/cost_admission_base_operators_20261006.md)。证据：[最新对照](/data/mazy/ECHO_loopspec/LOOPSPEC/results/cost_operator_transfer_20261006_v1/huginn_eval_fixed/cost_comparison.json)、[保留原策略的完整文本](/data/mazy/ECHO_loopspec/LOOPSPEC/results/cost_operator_transfer_20261006_v1/huginn_eval_fixed/fusion_reference_outputs.txt)、[完整 IDs](/data/mazy/ECHO_loopspec/LOOPSPEC/results/cost_operator_transfer_20261006_v1/huginn_eval_fixed/fusion_reference_outputs.json)。
+
 ### 配置
 
 - [raven_huginn_best.json](/data/mazy/ECHO_loopspec/LOOPSPEC/configs/raven_huginn_best.json)，`S=32, K=8, q2=16`，4 个名义 core 流水级。模型为 `2 pre + 32×4 core + 2 post`，132 个逻辑 KV 角色，hidden 5280。
@@ -209,7 +274,7 @@ Ouro-1.4B 旧版强制 3k 测速中的 mixed 191.3–195.7 / arithmetic 248.6–
 - 独立私有阶梯推进、bonus probe、通用同上下文 q1 state cache、FINAL-yield cap、grouped attention 均关闭。配置里 `block_min=6` 是兼容字段；当前 ordinary 路径不等同于必须凑够 6 才执行的旧式独立块提交。
 - Raven 系列受控测速使用 `POSITION_SEED=0`，即按位置固定的诊断初态，**不是官方 HF 的全局 RNG 初态**；三条服务路径须使用同一策略。
 
-### 吞吐与边界
+### 历史 cap 256 吞吐与边界
 
 2026-10-05，GPU 5，官方聊天模板、正常 EOS、4 提示 × 2 轮、cap 256；1,940 decode tokens。全部 8 条融合输出与同卡 LoopSpec 完整 ID 一致。
 
@@ -240,15 +305,41 @@ Ouro-1.4B 旧版强制 3k 测速中的 mixed 191.3–195.7 / arithmetic 248.6–
 
 ## Raven-Llama-3.2
 
-记录键：`raven-llama-s32-k8-tree8-q16`。状态：当前推荐，已有独立 HF 结构/生成核验。
+记录键：`raven-llama-s32-k8-tree8-repair-lean`。状态：当前优先复测的显式轻量配置，已有独立 HF 结构/生成核验；未改共享 preset／全局默认，不宣称所有初态或任务最优。
 
-### 配置
+### 当前轻量配置与吞吐
 
-- 采用 [raven_huginn_best.json](/data/mazy/ECHO_loopspec/LOOPSPEC/configs/raven_huginn_best.json) 的调度与 kernel 策略，不移植 Huginn 的模型数学或权重。`S=32, K=8, q2=16`；树 8/6/2，其余如 Huginn 小节。
+候选键：`raven-llama-s32-k8-tree8-repair-lean`，配置 [raven_llama_repair_lean.json](/data/mazy/ECHO_loopspec/LOOPSPEC/configs/raven_llama_repair_lean.json)。继承共享 preset，只关闭额外 repair、repair continuation、repair early successors 及其 sibling 状态缓存；主 q1 树、自动机更新、原生 q2 拒绝回退、FINAL-prefix 和普通联合波前保留，不缩减完整 S32。
+
+GPU 0，cap 512、capacity 2048，正序和反序各两轮，基线定义的共同子集为提示 0/3：
+
+| 路径 | 正序／反序 tok/s | 两轮周期 | 有效 core 行迭代 |
+|---|---:|---:|---:|
+| 同 kernel LoopSpec | 64.45 / 64.42 | 1,248 | 39,648 |
+| 共享修复参考 | 99.41 / 98.98 | 640 | 54,848 |
+| repair-lean | 106.39 / 105.45 | 640 | 51,888 |
+
+core 行减少 5.4%，周期不变。两次运行的全部 16 条请求输出均与同卡 LoopSpec 完整 ID 一致，包括排除项；相同修复参考的反序首端为 103.15 tok/s，仍低于 lean，但提示范围有限。乘法继续生成模板化 Q/A，代码答案有原生错误；不将此结果称为广泛非重复推理任务收益。原配置、历史 AR 与结构核验留在下方，不跨不同 cap／子集计算提升。
+
+总览合计两次主子集：LoopSpec 64.44、lean 105.91 tok/s，均 2,472 decode tokens；周期 2,496→1,280。这是正反序主子集共八请求，完整 ID 核验仍覆盖全部 16 请求。原 `raven-llama-s32-k8-tree8-q16` 的共享修复记录及 AR 留作下方历史参考。
+
+```sh
+.venv/bin/python scripts/benchmark_raven_final_work.py \
+  --model models/Raven-Llama-3.2 --preset configs/raven_llama_repair_lean.json \
+  --root results/recheck_raven_llama_lean_v1 --gpu 8 \
+  --context-length 2048 --cap 512 --rounds 2 \
+  --arms sglang,loopspec_kernels,fusion_off
+```
+
+此入口的 `fusion_off` 是关闭 FINAL-yield cap，不是关闭融合树。[本轮消融报告](/data/mazy/ECHO_loopspec/LOOPSPEC/docs/raven_repair_thinking_boundary_20261006.md)、[反序汇总](/data/mazy/ECHO_loopspec/LOOPSPEC/results/raven_repair_ablation_20261006_v2/llama/repair_comparison.json)、[lean 完整输出](/data/mazy/ECHO_loopspec/LOOPSPEC/results/raven_repair_ablation_20261006_v2/llama/fusion_repair_off_outputs.txt)。隐式默认和共享 Huginn 配置未改。
+
+### 原共享配置与模型结构
+
+- 原参考采用 [raven_huginn_best.json](/data/mazy/ECHO_loopspec/LOOPSPEC/configs/raven_huginn_best.json)；当前 lean 在其上覆盖四项修复相关设置，不移植 Huginn 的模型数学或权重。`S=32, K=8, q2=16`；树 8/6/2，其余如 Huginn 小节。
 - 实际模型为 `4 pre + 32×6 core + 4 post`，200 个 KV 角色，hidden 2048，Q32/KV8、head dim 64；Llama pre-norm、模型原有的缩放 RoPE。
 - 使用 base 原始补全文本及 tokenizer BOS/EOS，不伪造聊天模板；固定 serving context capacity 2048，不修改 checkpoint RoPE。q1 state cache 和 FINAL-yield cap 关闭。
 
-### 吞吐与边界
+### 历史三路吞吐与边界
 
 2026-10-05，GPU 7，cap 256、2 轮。全部三路 8 条完整输出相同。人工核查剔除 prompt 1 的 pencil 重复 Q/A，所有臂均取 IDs `0,2,3`，合计 1,234 decode tokens。
 
@@ -281,6 +372,41 @@ Raven-Llama 的上述 pencil 剔除来自人工复核，旧 `summary.json` 的�
 
 记录键：`olmo-s32-k4-tree8-g3`。状态：当前已确认的模型专用推荐，不使用 Huginn 未调优的 K8 作为最终配置。
 
+### 最新成本准入候选
+
+候选键：`olmo-s32-k4-tree8-g3-cost-net`。保留下方 preset 和所有树设置，显式叠加 `LOOPSPEC_RAVEN_TREE_COST_ADMISSION=net` 及匹配本模型、S/K、GPU 型号／能力和数值环境的成本表。margin 0.10、warmup 8 个已完成 FINAL 的同宽样本、负收益判定每八次保留一次探测、最近 32 个 cohort；根不计收益，censored 样本不判负。未知成本或根回退宽度没有 K 图时保留原策略。当前只校准 q1 K core，收益公式是近似，**不是实测端到端净省时**。
+
+2026-10-06，GPU 0、原始补全、正常 EOS、capacity 2048、cap 512、四提示 × 两轮，统一排除 pipeline 提示。每个方向六主请求、1,224 decode tokens：
+
+| 路径 | 正序／反序 tok/s | 每个方向周期 | 有效 core 行 |
+|---|---:|---:|---:|
+| 同 kernel LoopSpec | 100.49 / 100.42 | 1,328 | 41,792 |
+| 原融合控制 | 111.67 / 111.81 | 868 | 47,712 |
+| 成本 net | 113.27 / 113.33 | 864 | 47,384 |
+
+总览两次合计为 100.45→113.30 tok/s、2,656→1,728 周期。net 相对原融合每次仅少四周期／328 行，core 批次均为 3,712；全部 16 请求 ID 一致。**包含复读提示的全八请求周期反而 1,252→1,264**，不可与主子集混用。旧 cap 256 的 105.64 不用于计算本轮门控增益。
+
+先校准，再独立测速；不同阶段必须用新结果目录：
+
+```sh
+.venv/bin/python scripts/benchmark_raven_tree_cost.py \
+  --model models/Recurrent-OLMo-2-0425-train-recurrence-32 \
+  --preset configs/raven_olmo_s32_k4.json --gpu 0 \
+  --context-length 2048 --cap 256 --rounds 1 \
+  --cost-diagnostic --arms loopspec_kernels,fusion_cost_diagnostic \
+  --root results/recheck_olmo_cost_probe_v2
+
+.venv/bin/python scripts/benchmark_raven_tree_cost.py \
+  --model models/Recurrent-OLMo-2-0425-train-recurrence-32 \
+  --preset configs/raven_olmo_s32_k4.json --gpu 0 \
+  --context-length 2048 --cap 512 --rounds 2 \
+  --cost-profile results/recheck_olmo_cost_probe_v2/cost_probe/tree_cost.json \
+  --arms loopspec_kernels,fusion_reference,fusion_cost_audit,fusion_cost_net,fusion_reference_repeat \
+  --root results/recheck_olmo_cost_net_v2
+```
+
+反序生产用新目录加 `--reverse`；校准运行的 tok/s 不参与排名。成本表不能复制给 Huginn 或未经校准的新硬件。证据：[修复后正序](/data/mazy/ECHO_loopspec/LOOPSPEC/results/cost_operator_transfer_20261006_v1/olmo_eval_fixed/cost_comparison.json)、[反序](/data/mazy/ECHO_loopspec/LOOPSPEC/results/cost_operator_transfer_20261006_v1/olmo_eval_reverse/cost_comparison.json)、[net 完整文本](/data/mazy/ECHO_loopspec/LOOPSPEC/results/cost_operator_transfer_20261006_v1/olmo_eval_fixed/fusion_cost_net_outputs.txt)、[完整 IDs](/data/mazy/ECHO_loopspec/LOOPSPEC/results/cost_operator_transfer_20261006_v1/olmo_eval_fixed/fusion_cost_net_outputs.json)。首轮无效 net 保留作故障证据，不计成绩；原 preset 的默认仍 off。
+
 ### 配置
 
 - [raven_olmo_s32_k4.json](/data/mazy/ECHO_loopspec/LOOPSPEC/configs/raven_olmo_s32_k4.json)，继承共享 preset，显式覆盖 `K=4`、门槛 3；完整 `S=32, q2=16`，8 个名义 core 流水级。树 8 节点、深度 6、reserve 2、warmup 32、q1 更新。
@@ -289,7 +415,7 @@ Raven-Llama 的上述 pencil 剔除来自人工复核，旧 `summary.json` 的�
 - repair、repair continuation／early successor、sibling reuse、q1 FINAL-prefix overlay 均关闭。这些是模型专用覆盖，不能误改为 Huginn 的开启状态。
 - 原始 base completion、正常 EOS、serving capacity 2048。实测按宽度切换 M16 tile 没有稳定增益，未列为默认推荐。
 
-### 吞吐与边界
+### 历史三路吞吐与边界
 
 2026-10-05，GPU 9，cap 256、2 轮。三路全部 8 条完整 IDs 相同；基线定义剔除 prompt 2 的 pipeline 复读，主结果 IDs `0,1,3`、712 decode tokens。
 
@@ -319,7 +445,34 @@ Raven-Llama 的上述 pencil 剔除来自人工复核，旧 `summary.json` 的�
 
 ## Recurrent-TinyLlama-3T-train-recurrence-32
 
-记录键：`tinyllama-s32-k8-tree8-full`。状态：满血适配、正确性已有独立参考；模型专用树预算尚未完成全局寻优，512-token 主记录只有一轮。
+记录键：`tinyllama-s32-k8-tree8-repair-lean`。状态：当前优先复测的轻量满血配置，正确性已有独立参考，正反序各两轮；不宣称模型专用预算已全局寻优。
+
+### 当前轻量配置与吞吐
+
+候选键：`tinyllama-s32-k8-tree8-repair-lean`，配置 [raven_tinyllama_repair_lean.json](/data/mazy/ECHO_loopspec/LOOPSPEC/configs/raven_tinyllama_repair_lean.json)。保留 Tiny 专用 geometry、M16/tile ledger 关闭与 joint K max normal 16，只移除额外 repair／continuation／early successors 及 sibling 状态缓存。完整 S32、主 q1 树、q1 更新、FINAL-prefix、原生 q2 和普通联合波前不变。preset 继承共享文件并显式覆盖 Tiny 配置，不依赖多层继承。
+
+GPU 1，cap 512、capacity 2048，正序和反序各两轮，共同基线子集为提示 0/1/3：
+
+| 路径 | 正序／反序 tok/s | 两轮周期 | 有效 core 行迭代 |
+|---|---:|---:|---:|
+| 同 kernel LoopSpec | 61.88 / 61.76 | 2,868 | 91,216 |
+| 原修复参考 | 93.92 / 94.91 | 1,498 | 130,896 |
+| repair-lean | 98.46 / 96.57 | 1,518 | 120,272 |
+
+core 行减少 8.1%，周期反而多 1.34%，净吞吐仍提高；不能把关修复解释成周期减少。反序另一端的相同参考为 90.72 tok/s，lean 胜过两端，但尚无广泛任务显著性结论。两次运行的全部 16 条请求均与同卡 LoopSpec 完整 ID 一致；pencil 算术与去重函数仍有原生错误。旧同测 AR 与独立正确性记录保留在下方。
+
+总览两次主子集合计：LoopSpec 61.82、lean 97.50 tok/s，均 5,632 decode tokens；周期 5,736→3,036。主子集共 12 请求，完整 ID 核验覆盖全部 16 请求。旧 `tinyllama-s32-k8-tree8-full` 的一轮记录不再作为总览当前候选。
+
+```sh
+.venv/bin/python scripts/benchmark_raven_final_work.py \
+  --model models/Recurrent-TinyLlama-3T-train-recurrence-32 \
+  --preset configs/raven_tinyllama_repair_lean.json \
+  --root results/recheck_tinyllama_lean_v1 --gpu 9 \
+  --context-length 2048 --cap 512 --rounds 2 \
+  --arms sglang,loopspec_kernels,fusion_off
+```
+
+[本轮消融报告](/data/mazy/ECHO_loopspec/LOOPSPEC/docs/raven_repair_thinking_boundary_20261006.md)、[反序汇总](/data/mazy/ECHO_loopspec/LOOPSPEC/results/raven_repair_ablation_20261006_v2/tiny/repair_comparison.json)、[lean 完整输出](/data/mazy/ECHO_loopspec/LOOPSPEC/results/raven_repair_ablation_20261006_v2/tiny/fusion_repair_off_outputs.txt)。原满血 preset／隐式默认未被覆盖。
 
 ### 配置
 
@@ -328,7 +481,7 @@ Raven-Llama 的上述 pencil 剔除来自人工复核，旧 `summary.json` 的�
 - joint K max normal 16；M16 宽度覆盖为空、tile ledger 关闭；同上下文 q1 state cache 与 FINAL-yield cap 关闭。
 - 原始 base completion、tokenizer BOS 1/EOS 2，正常 EOS；serving capacity 2048，不设置额外 PAD。q1 诊断初态策略与其他 Raven 对照一致。
 
-### 吞吐与边界
+### 历史三路吞吐与边界
 
 2026-10-05，GPU 8，cap 512、1 轮，全部三路 4 条完整 IDs 相同。剔除基线 prompt 2 的 pipeline 复读，主结果 IDs `0,1,3`，1,408 decode tokens；代码提示正常 EOS 结束。
 
@@ -346,7 +499,7 @@ Raven-Llama 的上述 pencil 剔除来自人工复核，旧 `summary.json` 的�
 
 ### 复测指令
 
-与 512-token 历史记录同轮数：
+以下复现旧满血 preset 的一轮历史记录；当前优先使用上方 lean／两轮命令：
 
 ```sh
 .venv/bin/python scripts/benchmark_raven_final_work.py \
@@ -357,7 +510,7 @@ Raven-Llama 的上述 pencil 剔除来自人工复核，旧 `summary.json` 的�
   --arms sglang,loopspec_kernels,fusion_off
 ```
 
-下一次确认建议改成 `--rounds 2` 并使用新结果目录，再判断是否替换一轮记录。不要超出模型 2048 的 position/serving capacity 强测 3k。
+两轮 lean 对照现已完成并进入总览。不要超出模型 2048 的 position/serving capacity 强测 3k。
 
 ### 证据与完整输出
 
@@ -372,7 +525,7 @@ Raven-Llama 的上述 pencil 剔除来自人工复核，旧 `summary.json` 的�
 
 官方 Thinking 模板由元数据检测而非文件夹名称；测评显式传入 `enable_thinking=True`，聊天 API 未指定时也默认开启。显式 False 或 `reasoning_effort=none` 仍遵循官方模板；只去掉思考前缀，不用硬约束禁止模型自行生成 `<think>`。EOS/chat stop 为 `[2]`，`</think>` 只划分思考与答案。
 
-2026-10-06，GPU 3，8 提示 × 2 轮、cap 1536、正常 EOS、不剔除提示：
+下面保留完整适配阶段的三路参考：2026-10-06，GPU 3，8 提示 × 2 轮、cap 1536、正常 EOS、不剔除提示。不是最新 norm 候选的同次基线：
 
 | 路径 | 同提示合计 tok/s | 周期或 AR 步数 |
 |---|---:|---:|
@@ -400,6 +553,30 @@ Raven-Llama 的上述 pencil 剔除来自人工复核，旧 `summary.json` 的�
 [长测汇总](/data/mazy/ECHO_loopspec/LOOPSPEC/results/ouro_thinking_full_20261005_v1/confirm_14b/summary.json)、[完整参考 profile 输出](/data/mazy/ECHO_loopspec/LOOPSPEC/results/ouro_thinking_full_20261005_v1/confirm_14b/fusion_previous_outputs.txt)、[真实聊天 API 输出](/data/mazy/ECHO_loopspec/LOOPSPEC/results/ouro_thinking_full_20261005_v1/api_14b/outputs.txt)、[完整适配报告](/data/mazy/ECHO_loopspec/LOOPSPEC/docs/ouro_thinking_full_support_20261006.md)。独立 HF 缓存检查通过，仍与 serving 不同，且独立 HF 乘法题答 364；不能称为已经完全数值对齐。
 
 历史索引记录：`ouro14-thinking-s4-k1-tree8-b2-screen`，GPU 4、cap 1024 的 139.52 tok/s，保留在 [旧汇总](/data/mazy/ECHO_loopspec/LOOPSPEC/results/ouro_family_best_20261005_v1/Ouro-1.4B-Thinking/summary.json)。本次替换是补齐显式 profile/API、增加生成上限与同卡复核，不是不同长度成绩直接排名。
+
+### 当前优先复测的 norm 候选
+
+候选键：`ouro14-thinking-s4-k1-tree8-norm-both`，未替换部署默认。2026-10-06，GPU 9、相同 8 提示 × 2 轮、cap 1536／正常 EOS，原融合 144.15→norm `both` 146.33 tok/s（+1.51%）。全部 16 条完整输出 ID、10,424 decode tokens、11,068 周期和 71,702 core 行不变。相同 norm 的 LoopSpec 129.85；1.127× 仅是同提示比，算法完整 ID 仍只有 2/16 匹配。norm＋窄 QKV 仅 144.80，不给该模型额外启用。
+
+本轮同 norm 的两请求匹配子集为 460 decode tokens：148.13→144.89 tok/s、598→544 周期，速度比 0.978×。周期减少并未覆盖每周期额外成本；这一小子集不能证明全任务效果，却明确不能作为严格无损提速证据。
+
+只增加 `LOOPSPEC_OURO_NORM_FUSION=both`，投影 policy 仍 off；保留上述 S4/K1、8/6/2、b2 树、联合 core、普通宽波前、官方 Thinking 模板。launcher 仍使用 `fusion_previous`，不会自动应用候选；请选 core benchmark 的正确 arm：
+
+```sh
+.venv/bin/python scripts/benchmark_ouro_thinking_core.py \
+  --model models/Ouro-1.4B-Thinking --gpu 9 \
+  --root results/recheck_ouro14_thinking_norm_v1 \
+  --cap 1536 --rounds 2 --context-length 4096 \
+  --arms loopspec_norm,fusion_reference,fusion_norm_both --reverse
+```
+
+[同状态与长测报告](/data/mazy/ECHO_loopspec/LOOPSPEC/docs/ouro_thinking_core_20261006.md)、[同次比较](/data/mazy/ECHO_loopspec/LOOPSPEC/results/ouro_thinking_core_20261006_v1/confirm_14b/core_comparison.json)、[完整模型输出](/data/mazy/ECHO_loopspec/LOOPSPEC/results/ouro_thinking_core_20261006_v1/confirm_14b/fusion_norm_both_outputs.txt)、[完整 IDs](/data/mazy/ECHO_loopspec/LOOPSPEC/results/ouro_thinking_core_20261006_v1/confirm_14b/fusion_norm_both_outputs.json)。
+
+### 未晋级的 FINAL 与边界消融
+
+2026-10-06 的 FINAL 关键路径消融（仍未替换部署默认）：GPU9、4 提示、cap 512／正常 EOS，定向修复头缓存及冲突暂停未净提速。固定 8 节点内留一行同位置独立修复根，周期 2178 → 2150、core 行 12678 → 12470，但吞吐 135.99 → 135.56 tok/s，完整 ID 仅 1/4 与控制相同；不能称为稳定或无损增益。新增策略保持 off。[FINAL 账本、消融与复测命令](/data/mazy/ECHO_loopspec/LOOPSPEC/docs/ouro_thinking_final_20261006.md)、[修复根的完整输出](/data/mazy/ECHO_loopspec/LOOPSPEC/results/ouro_thinking_final_20261006_v2/screen_14b/fusion_root1_q2_outputs.txt)。
+
+后续真实首拒／后继领先实验：已将完整前缀匹配的 q1 top-2 修复头及其自身真实 q1 后继接入普通因果批次，FINAL 命中保留原进度；不另起 TARGET_VERIFY 或 bonus 前向。GPU 3，cap 512 的 heads 冷选择 135→101、周期 2178→2119，但 core 行 12678→13860、吞吐 134.44→133.46。cap 1024 收紧候选的 tails 为 128.27→128.98，低于相同控制重测 129.57，且完整 ID 只有 2/4 一致，未证明净收益。`LOOPSPEC_OURO_BOUNDARY_REPAIR` 保持 off。[边界策略、512/1024 账本与指令](/data/mazy/ECHO_loopspec/LOOPSPEC/docs/raven_repair_thinking_boundary_20261006.md)、[新变体完整输出](/data/mazy/ECHO_loopspec/LOOPSPEC/results/ouro_thinking_boundary_20261006_v2/thinking14/fusion_costly_tails_outputs.txt)。
 
 ## Ouro-2.6B-Thinking
 
@@ -433,12 +610,38 @@ Raven-Llama 的上述 pencil 剔除来自人工复核，旧 `summary.json` 的�
 
 历史索引记录：`ouro26-thinking-s4-k1-tree8-b2-screen`，GPU 5、cap 1024 的 88.62 tok/s，保留在 [旧汇总](/data/mazy/ECHO_loopspec/LOOPSPEC/results/ouro_family_best_20261005_v1/Ouro-2.6B-Thinking/summary.json)。本次替换是补齐显式 profile/API、增加上限并复核，不抹掉原始数据。
 
+### 当前优先复测的 norm 与 QKV 候选
+
+候选键：`ouro26-thinking-s4-k1-tree8-norm-qkv64`，未替换部署默认。2026-10-06，GPU 3、相同 8 提示 × 2 轮、cap 1536／正常 EOS，原融合 85.40→norm＋窄 QKV 86.49 tok/s（+1.28%）。全部 16 条完整输出 ID、10,872 decode tokens、10,156 周期和 70,414 core 行不变；14 个正常 EOS，两个解释题到 cap，与控制一致。历史 GPU 2 的 88.86 仍保留，不用跨卡最高值来替换本轮受控比较。
+
+保留上述 S4/K1、8/6/2、b2 树及全部波前设置，增加 `NORM_FUSION=both`＋QKV-only／1..16 行／N64／single-pass=1，完整环境变量名称与基础 Ouro-1.4B 小节一致。现有 launcher 的 `fusion_previous` 不会应用这组算子，请显式选择：
+
+```sh
+.venv/bin/python scripts/benchmark_ouro_thinking_core.py \
+  --model models/Ouro-2.6B-Thinking --gpu 3 \
+  --root results/recheck_ouro26_thinking_norm_qkv_v1 \
+  --cap 1536 --rounds 2 --context-length 4096 \
+  --arms loopspec_norm,fusion_reference,fusion_norm_both,fusion_norm_qkv64_narrow --reverse
+```
+
+这个入口本轮仅有同 norm 的 LoopSpec 71.84，没有同 QKV 臂；不能将 86.49／71.84 全算作树算法增益。仅 norm 的受控比较为融合 85.89／LoopSpec 71.84，约 1.196×，完整 ID 也仅 2/16 相同。下一次应补同 norm＋QKV 的新鲜 LoopSpec 对照后再报告纯算法比。
+
+组合候选与仅 norm 基线相同 ID 的两请求为 1,038 decode tokens：86.04→96.75 tok/s、1,128→944 周期；仍缺同 QKV 公平基线，不把这组比值写作纯算法收益。
+
+[同状态与长测报告](/data/mazy/ECHO_loopspec/LOOPSPEC/docs/ouro_thinking_core_20261006.md)、[同次比较](/data/mazy/ECHO_loopspec/LOOPSPEC/results/ouro_thinking_core_20261006_v1/confirm_26b/core_comparison.json)、[完整模型输出](/data/mazy/ECHO_loopspec/LOOPSPEC/results/ouro_thinking_core_20261006_v1/confirm_26b/fusion_norm_qkv64_narrow_outputs.txt)、[完整 IDs](/data/mazy/ECHO_loopspec/LOOPSPEC/results/ouro_thinking_core_20261006_v1/confirm_26b/fusion_norm_qkv64_narrow_outputs.json)。
+
+### 未晋级的 FINAL 与边界消融
+
+2026-10-06 的 FINAL 关键路径消融（仍未替换部署默认）：GPU3、4 提示、cap 512／正常 EOS，定向修复头及固定预算独立修复根均没有净提速。单根复用相对新原融合为 88.16 → 85.50 tok/s、1986 → 2034 周期，完整 ID 2/4 相同；不更改已有推荐配置。[FINAL 账本与所有失败消融](/data/mazy/ECHO_loopspec/LOOPSPEC/docs/ouro_thinking_final_20261006.md)、[单根复用完整输出](/data/mazy/ECHO_loopspec/LOOPSPEC/results/ouro_thinking_final_20261006_v2/screen_26b/fusion_root1_q2_outputs.txt)。
+
+后续真实首拒／后继领先实验：GPU 9，cap 512 的 tails 冷选择 65→47，但周期 1986→1993、吞吐 87.82→85.73；真实修复后继 163 个仅兑现 2 个。cap 1024 的收紧 tails 为 86.84→80.53，1,800 个修复输入最终用到 28 个，完整 ID 只有 2/4 一致。提高 gain 也未改善匹配输出子集的吞吐。普通波前保进度机制已打通，候选低兑现仍限制净收益，新的边界策略继续 off。[本轮完整报告与失败记录](/data/mazy/ECHO_loopspec/LOOPSPEC/docs/raven_repair_thinking_boundary_20261006.md)、[新变体完整输出](/data/mazy/ECHO_loopspec/LOOPSPEC/results/ouro_thinking_boundary_20261006_v2/thinking26/fusion_costly_tails_outputs.txt)。
+
 ## 后续替换规则
 
 1. 每个模型保留唯一“当前推荐”记录键。候选先单独保存，不因一次 tok/s 更高就覆盖；不同 `K`、q2、EOS、提示、循环数和筛选集分开记录。
 2. 使用新结果目录，同卡运行 fresh AR／kernel-matched LoopSpec／融合，至少两轮；冻结源码并保留 preset 和完整命令，记录 GPU 型号、精度、target `S`、`K`、q2、KV split、上下文容量与初态策略。
 3. 检查完整 token-ID 一致性、正常 EOS、复读和实际回答。若存在漂移，同时报告全量与相同输出的配对子集；不能删掉融合的坏样本却保留基线样本来计算增益。
-4. 更新本文件对应模型的配置、吞吐/周期、实测条件、结果链接、输出链接和复测命令，再同步总览行。Raven 同时更新选中的 `configs/*.json`；Ouro 同时更新参考配置和实际应用它的 benchmark arm。
+4. 更新本文件对应模型的配置、吞吐/周期、实测条件、结果链接、输出链接和复测命令，再同步总览行。已有候选必须写明实际 preset／benchmark arm 及额外环境变量；只有决定晋级部署配置时才同步改 `configs/*.json`／launcher，不因文档更新自动改变默认。通用算子必须提供共享同算子的基线；缺少时明确写“待同 kernel 基线”。
 5. 旧最佳写成该节一行“被替代记录：日期／配置键／证据路径／替换原因”，保留原始结果，不覆盖已有输出目录。只把稳定且质量合格的结果提升为推荐；没有证据时继续标“待测”。
 
 每次更新至少填齐以下记录卡，可直接替换对应模型的字段：
@@ -456,8 +659,10 @@ tree: {nodes: N, depth: D, gate: G, reserve: R, warmup: W}
 prompt_and_eos: 模板或原始补全、正常EOS、cap、提示IDs、轮数
 hardware_and_math: GPU型号、BF16、KVsplit、serving容量、初态策略
 throughput_tok_s: {sglang_ar: null, loopspec_matched: null, fusion: null}
+aggregation: 单次两轮 / 正反序合计tokens除以合计seconds
+operator_and_admission: 完整环境变量、适用宽度、模型专用成本表或null
 cycles: {scope: 同一筛选集总和, loopspec: null, fusion: null}
-output_id_parity: 完整ID匹配请求数 / 全部请求数
+output_id_parity: {vs_loopspec: 完整ID匹配请求数/全部请求数, vs_fusion_control: 同上}
 excluded_prompts: 基线定义的剔除项与理由
 source_and_results: manifest、源码/preset指纹、汇总路径
 full_outputs: 文本及tokenIDs路径

@@ -24,7 +24,8 @@ class FutureQ1Logits:
         if len(topk) != tree.node_count:
             raise ValueError('future q1 rows must align with all real tree nodes')
         accepted = set(accepted_nodes)
-        paths = {}
+        paths = {node:context[:-1] + (int(tree.tokens[node]),)
+                 for node in getattr(tree, 'repair_roots', ())}
         for path in tree.paths:
             for depth, node in enumerate(path):
                 node_context = context + tuple(tree.tokens[item] for item in path[1:depth+1])

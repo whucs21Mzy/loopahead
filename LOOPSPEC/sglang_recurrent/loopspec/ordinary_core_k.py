@@ -22,6 +22,20 @@ from .ordinary_causal import causal_cursor_views
 logger = logging.getLogger(__name__)
 
 
+def selected_core_k_widths(available, maximum, extra=''):
+    """Capture only explicit, already-supported widths; never pad live rows."""
+    if type(maximum) is not int or maximum < 1:
+        raise ValueError('ordinary core K max width must be positive')
+    available = tuple(available)
+    try:
+        additional = set(int(value.strip()) for value in extra.split(',') if value.strip())
+    except ValueError as exc:
+        raise ValueError('ordinary K extra widths must be integer widths') from exc
+    if any(value < 1 or value not in available for value in additional):
+        raise ValueError('ordinary K extra width lacks an existing recurrent role graph')
+    return tuple(width for width in available if width <= maximum or width in additional)
+
+
 def fill_core_metadata(payload, cursors, tokens, slots):
     """Pack one role's pre-append cursor values, without touching its ownership."""
     width = len(tokens)
@@ -103,11 +117,14 @@ class RavenOrdinaryCoreKGraphs:
         self.backend = FullCudaGraphBackend(graph)
         self.shapes = {}
         max_width = int(os.environ.get('LOOPSPEC_RAVEN_ORDINARY_K_MAX_WIDTH', '32')) if max_width is None else max_width
-        if max_width < 1:
-            raise ValueError('ordinary core K max width must be positive')
-        for width in graph.role_batch_sizes['recurrent']:
-            if width <= max_width:
-                self._capture(width)
+        for width in selected_core_k_widths(graph.role_batch_sizes['recurrent'], max_width,
+                os.environ.get('LOOPSPEC_RAVEN_ORDINARY_K_EXTRA_WIDTHS', '')):
+            self._capture(width)
+        self.marginal_probe = None
+        directory = os.environ.get('LOOPSPEC_ORDINARY_REPAIR_MARGIN_DIR')
+        if directory:
+            from .repair_marginal_probe import RepairMarginalProbe
+            self.marginal_probe = RepairMarginalProbe(self,directory)
 
     def _capture(self, width):
         graph = self.graph
@@ -215,6 +232,8 @@ class RavenOrdinaryCoreKGraphs:
 
     def execute(self, request, start_stages, tokens, branches, parents, slots):
         prepared = self.prepare(request, start_stages, tokens, branches, parents, slots)
+        if self.marginal_probe is not None:
+            self.marginal_probe.run(request,prepared,slots,branches,start_stages)
         shape = prepared.shape
         width = len(tokens)
         virtual_rows = (sum(cursor.pending_parent_req_pool_idx is not None

@@ -1703,7 +1703,8 @@ class RecurrentRequest:
                     hidden, pending.reference_injected, pending.raven_parallel_roles,
                     future_topk, pending.sibling_predictions.tolist(),
                     position=prefix, cycle=getattr(pending, 'sibling_cycle', 0),
-                    read_bound=pending.q1_final_prefix_limit)
+                    read_bound=pending.q1_final_prefix_limit,
+                    selected_nodes=path.node_indices)
             bulk_materialize = getattr(self, 'q1_bulk_materialize', False)
             if bulk_materialize:
                 from .q1_materialize import materialize_role_paths
@@ -1819,6 +1820,18 @@ class RecurrentRequest:
                 future_topk=future_topk,
             )
 
+        state_reuse = getattr(self, 'q1_state_reuse', None)
+        if state_reuse is not None:
+            # Ouro has one core role, deterministic embedding initialization
+            # and no injected state. Pin real off-path slots before their tree
+            # ownership is released; consumers still supply their own prefix.
+            actual_root = SimpleNamespace(index=pending.future_root_lane.index,
+                context=pending.future_root_context)
+            state_reuse.capture_tree(actual_root, tree, hidden, None,
+                (('core', 0, cursor, prefix, reserved),), future_topk,
+                pending.sibling_predictions.tolist(), position=prefix,
+                cycle=getattr(pending, 'sibling_cycle', 0), read_bound=0,
+                selected_nodes=path.node_indices)
         selected_slots = [reserved[index] for index in path.node_indices]
         selected_set = set(selected_slots)
         mapping[cursor.req_pool_idx, prefix : prefix + len(selected_slots)].copy_(

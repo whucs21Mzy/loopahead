@@ -205,6 +205,92 @@ def test_tree_registry_contains_complete_contexts_for_all_branches_not_ngram_ali
                                            paths=((0, 1, 3), (0, 2, 3))))
 
 
+def test_ouro_offpath_capture_has_no_injection_or_selected_path_lease():
+    p = pool()
+    cache = Q1StateReuse(p.retain, p.release, mode='reuse', capacity=32, scope='tree_offpath')
+    hidden = torch.arange(8*4).reshape(8, 4).float()
+    cursor = NS(seq_len=6, pending_parent_req_pool_idx=None)
+    records = (('core', 0, cursor, 6, tuple(range(10, 18))),)
+    predictions, topk = (10, 12, 13, 99, 98), ((10, 11), (12,), (13,), (99,), (98,))
+    cache.capture_tree(lane(), tree(), hidden, None, records, topk, predictions,
+        position=6, cycle=2, read_bound=0, selected_nodes=(0, 1, 3))
+    assert set(p.shared_refs) == {12, 14}
+    assert len(cache.entries) == 2 and all(e.injected is None for e in cache.entries.values())
+    hidden.fill_(99)
+    offpath = lane(index=5, token=13, context=(7, 8, 9, 11, 13), branch=50)
+    entry = cache.find(offpath, position=8, cycle=2, read_bound=0)
+    assert entry.roles == (('core', 0, 14),)
+    assert torch.equal(entry.hidden, torch.arange(16, 20).float())
+    p.release(range(10, 18))
+    assert p.live.issuperset({12, 14}) and 10 not in p.live
+    cache.installed(entry, offpath, steps=1)
+    cache.close()
+    assert not p.shared_refs and 14 in p.live and 12 not in p.live
+    p.release([14])
+
+
+def test_ouro_ordinary_publication_does_not_snapshot_already_progressing_rows():
+    from sglang_recurrent.loopspec.executor import LosslessLoopSpecExecutor
+    p = pool()
+    cache = Q1StateReuse(p.retain, p.release, mode='store', scope='tree_offpath')
+    ex = NS(_q1_state_reuse=cache)
+    LosslessLoopSpecExecutor._remember_completed_q1(ex, lane(), 0, 0, read_bound=0)
+    assert not cache.entries and not p.shared_refs
+
+
+def test_ouro_repair_heads_never_pin_speculative_offpath_descendants_or_main_nodes():
+    p = pool()
+    cache = Q1StateReuse(p.retain, p.release, mode='reuse', scope='tree_heads')
+    hidden = torch.arange(8*4).reshape(8, 4).float()
+    cursor = NS(seq_len=6, pending_parent_req_pool_idx=None)
+    records = (('core', 0, cursor, 6, tuple(range(10, 18))),)
+    cache.capture_tree(lane(), tree(), hidden, None, records,
+        ((10, 11), (12,), (13,), (99,), (98,)), (10, 12, 13, 99, 98),
+        position=6, cycle=2, read_bound=0, selected_nodes=(0, 1, 3))
+    assert set(p.shared_refs) == {12}
+    assert set(cache.entries) == {(7, 8, 9, 11)}
+    assert cache.counts['early_tree_snapshot_rows'] == 1
+    assert cache.counts['snapshot_bytes'] == 4*4
+    hidden.fill_(999)
+    assert torch.equal(cache.entries[(7, 8, 9, 11)].hidden, torch.arange(8, 12).float())
+    cache.close()
+    assert not p.shared_refs
+
+
+def test_ouro_state_reuse_installs_only_core_role_and_retains_hidden_progress(monkeypatch):
+    from sglang_recurrent.loopspec.executor import LosslessLoopSpecExecutor
+    p = pool()
+    cache = Q1StateReuse(p.retain, p.release, mode='reuse', scope='tree_offpath')
+    entry = row(injected=None, roles=(('core', 0, 21),), read_bound=0, source='tree')
+    cache.add(entry)
+    mapping = torch.zeros((20, 32), dtype=torch.int32)
+    mapping[0, :6] = torch.arange(6) + 10
+    parent = NS(core_cursors={0:NS(req_pool_idx=0, seq_len=6,
+        pending_parent_req_pool_idx=None, owned_kv_slots=[])})
+    nodes = {2:parent}
+    def cursors(role, stages, branches, parents):
+        target = NS(req_pool_idx=4, seq_len=6, pending_parent_req_pool_idx=0, owned_kv_slots=[])
+        nodes[4] = NS(core_cursors={0:target})
+        return [target]
+    bank = torch.zeros((8, 4))
+    ex = NS(_q1_state_reuse=cache, schedule=NS(step_size=1, proposal_stage=0),
+        _branch_parents={}, metrics={'pipeline_cycles':2}, _state_slots=NS(acquire=lambda:5),
+        request=NS(prefill_len=3, has_pre_attention=False, has_post_attention=False,
+            q1_final_prefix_policy=None,
+            branch_manager=NS(_branch_nodes=nodes, get_or_create_cursors=cursors),
+            runner=NS(req_to_token_pool=NS(req_to_token=mapping), decode_cuda_graph_runner=NS(
+                recurrent_hidden_bank=bank, recurrent_injected_bank=None))))
+    ex._completed_q1_roles = lambda: LosslessLoopSpecExecutor._completed_q1_roles(ex)
+    monkeypatch.setenv('LOOPSPEC_OURO_Q1_STATE_CHECK', '1')
+    result = LosslessLoopSpecExecutor._reuse_completed_q1(ex, lane())
+    assert result.state == 5 and result.prediction == entry.prediction
+    assert torch.equal(bank[5], entry.hidden)
+    assert torch.equal(mapping[4,:6], mapping[0,:6]) and mapping[4,6] == 21
+    assert nodes[4].core_cursors[0].owned_kv_slots == [21]
+    assert cache.counts['checked_state_transfers'] == 1
+    assert cache.counts['avoided_core_row_iterations'] == 1
+
+
 @pytest.mark.parametrize('fault', [None, 'padding', 'prefix', 'pending', 'alias', 'missing_topk'])
 def test_early_tree_capture_preserves_future_and_offpath_states_before_consumption(fault):
     p = pool(); cache = Q1StateReuse(p.retain, p.release, mode='reuse', capacity=32)

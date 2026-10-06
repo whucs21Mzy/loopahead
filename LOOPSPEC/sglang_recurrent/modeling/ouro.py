@@ -130,6 +130,8 @@ class OuroDecoderLayer(Gemma2DecoderLayer):
         install_ouro_silu(self.mlp.act_fn)
         install_ouro_rope(self.self_attn.rotary_emb)
         install_ouro_rope_kv(self.self_attn)
+        from .ouro_norm import norm_fusion_policy
+        self.ouro_norm_fusion = norm_fusion_policy()
         if fixed_width:
             if fixed_width < 1:
                 raise ValueError("LOOPSPEC_FIXED_PROJECTION_WIDTH must be positive")
@@ -148,6 +150,9 @@ class OuroDecoderLayer(Gemma2DecoderLayer):
                 use_stable_projection(self.mlp.down_proj)
 
     def forward(self, positions, hidden_states, forward_batch):
+        from .ouro_norm import can_fuse_ouro_norm, fused_ouro_forward
+        if can_fuse_ouro_norm(self, hidden_states):
+            return fused_ouro_forward(self, positions, hidden_states, forward_batch)
         hidden_states, residual = Gemma2DecoderLayer.forward(
             self, positions, hidden_states, forward_batch, residual=None
         )
