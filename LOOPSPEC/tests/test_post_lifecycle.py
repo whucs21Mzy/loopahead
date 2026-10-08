@@ -120,6 +120,7 @@ def test_selection_without_ordinary_endpoint_flushes_before_reading_logits():
         p, 'q1_logits', torch.tensor([[0., 1.], [1., 0.]])))
     tree_stream = NS(wait_event=Mock())
     request.runner.decode_cuda_graph_runner.q1_tree_stream = tree_stream
+    pending.tree = NS(node_count=2)
     pending.tree_tokens = torch.tensor([1, 0])
     pending.paths_gpu = torch.tensor([[0, 1]])
     pending.lengths_gpu = torch.tensor([2])
@@ -129,13 +130,14 @@ def test_selection_without_ordinary_endpoint_flushes_before_reading_logits():
     pending.compact_host = torch.empty(3, dtype=torch.int32)
     pending.done, pending.keepalive = Mock(), ()
     with patch('torch.cuda.stream', return_value=nullcontext()), patch(
-        'sglang_recurrent.loopspec.request.select_greedy_path_gpu',
-        return_value=torch.tensor([1, 0, 1], dtype=torch.int32)):
+        'sglang_recurrent.loopspec.request.select_prediction_path_gpu',
+        return_value=torch.tensor([1, 0, 1], dtype=torch.int32)) as select:
         request.queue_q1_tree_selection(pending)
     assert request._joint_q1_post_pending is None and pending.selection_queued
     tree_stream.wait_event.assert_called_once_with(pending.model_done)
     pending.done.record.assert_called_once_with(tree_stream)
     assert pending.topk_host.tolist() == [[1]]
+    assert select.call_args.args[0].tolist() == [1, 0]
 
 
 def test_standalone_fallback_records_model_done_only_after_post_submission():

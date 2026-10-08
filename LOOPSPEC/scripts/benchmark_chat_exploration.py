@@ -184,6 +184,8 @@ def build_command(root, out, gpu, family, spec, *, rounds, ids, cap):
                "--modes", mode, "--prompt-manifest", str(manifest), "--save-output-ids",
                "--server-timeout", "1500", "--request-timeout", "240",
                "--triton-kv-splits", str(spec.get('triton_kv_splits', 1)), "--output", str(out), *opts]
+    command += ['--temperature', str(spec.get('temperature', 0)),
+                '--sampling-seed', str(spec.get('sampling_seed', 1234))]
     if not spec.get("forced"):
         command += ["--respect-eos", "--eos-token-ids", *map(str, rows[0]["eos_token_ids"])]
     if ids:

@@ -177,7 +177,7 @@ def test_normal_wavefront_and_parallel_tree_are_supported():
 @pytest.mark.parametrize('flag', ['sampling', 'block', 'two_cycle', 'patch',
                                   'coalesced', 'bonus', 'native_tail', 'private'])
 def test_unstaged_alternate_consumers_fail_closed(flag):
-    with pytest.raises(ValueError, match='unpatched ordinary greedy'):
+    with pytest.raises(ValueError, match='unpatched ordinary supported wavefront'):
         validate_prefix_runtime(**{flag: True})
 
 

@@ -10,7 +10,8 @@ Kernel tl.tensor arguments represent device pointers. Strides are in elements,
 and tl.constexpr dimensions/flags specialize the launch. Kernels write their
 output buffers and return None. Calls share mutable scratch space and must be
 ordered on one stream or through explicit dependencies, not run concurrently.
-The CDF-boundary TODO below documents a known sampling correctness limitation.
+The positive-weight CDF guard below prevents zero-support boundary picks;
+float32 reductions still carry ordinary finite-precision sampling error.
 """
 
 import torch
@@ -47,7 +48,15 @@ def _categorical_chunk_sums_kernel(
     tl.store(chunk_sums + row * chunks + chunk, tl.sum(values, axis=0))
 
 
-# TODO(CDF boundary): Share a guarded CDF pick across this kernel,
+@triton.jit
+def _positive_cdf_pick(weights, cdf, target, offsets, block: tl.constexpr):
+    first = tl.min(tl.where((weights > 0) & (cdf > target), offsets, block), 0)
+    last = tl.max(tl.where(weights > 0, offsets, 0), 0)
+    # An inactive, zero-mass q2 row returns 0; its action flag disables use.
+    return tl.where(first < block, first, last)
+
+
+# CDF boundary fix: A shared guarded CDF pick is used across this kernel,
 # _categorical_pick_top_p_kernel, and _categorical_pick_second_proposal_kernel,
 # for BOTH chunk selection and token selection. Float32 sum/cumsum rounding
 # can leave no CDF candidate, making argmax(all_false) return offset 0 even
@@ -55,7 +64,7 @@ def _categorical_chunk_sums_kernel(
 # preceding_mass can also make the local target slightly negative. A positive
 # weight mask is needed even when a CDF candidate exists; clamping u below 1
 # alone is insufficient. Greedy decisions do not use these kernels.
-# Candidate shared helper, with zero weights at masked/padded positions:
+# Implemented shared helper, with zero weights at masked/padded positions:
 #   first = min(where((weights > 0) & (cdf > target), offsets, BLOCK))
 #   last = max(where(weights > 0, offsets, 0))
 #   pick = where(first < BLOCK, first, last)
@@ -83,10 +92,10 @@ def _categorical_chunk_sums_kernel(
 # (-1.12%). Uninstrumented full generation, 16 matched-seed pairs x 128 tokens:
 # 30.177238 -> 30.177739 s (+0.0017%), identical tokens in all 16 pairs;
 # no material end-to-end runtime difference resolved. Loading/warmup excluded.
-# Before landing, add GPU regressions for missing CDF candidates, internal
-# boundaries, zero/padded weights, and q2 residuals including inactive rows.
-# Q2 was not exercised by this generation audit; timings are specific to this
-# configuration.
+# The historical audit above did not exercise Q2. The landed helper's host-GPU
+# regressions cover sparse/chunk boundaries, zeros/padding, top-p and inactive
+# q2 residuals in tests/test_stochastic_q1_tree.py. Historical timings are
+# specific to that earlier configuration, not this deployment's speed claim.
 @triton.jit
 def _categorical_pick_kernel(
     probabilities: tl.tensor,
@@ -105,7 +114,7 @@ def _categorical_pick_kernel(
     is float32 [B] in [0,1), and samples receives int64 token IDs [B]. Weights
     need not sum to one but must have positive row mass. chunk_block is the
     power-of-two padded C. Grid (B,), launched after the chunk-sum kernel by
-    sample() or the rejection callback _sample_with_uniforms(). See CDF TODO.
+    sample() or the rejection callback _sample_with_uniforms(). Uses the CDF guard.
     """
     row = tl.program_id(0)
     chunk_offsets = tl.arange(0, chunk_block)
@@ -117,11 +126,7 @@ def _categorical_pick_kernel(
     total = tl.sum(sums, axis=0)
     target = tl.load(uniforms + row) * total
     chunk_cdf = tl.cumsum(sums, axis=0)
-    selected_chunk = tl.argmax(
-        (chunk_cdf > target).to(tl.int32),
-        axis=0,
-        tie_break_left=True,
-    )
+    selected_chunk = _positive_cdf_pick(sums, chunk_cdf, target, chunk_offsets, chunk_block)
     # Convert the full-distribution target to a target within the chosen chunk.
     preceding_mass = tl.sum(
         tl.where(chunk_offsets < selected_chunk, sums, 0.0), axis=0
@@ -135,11 +140,7 @@ def _categorical_pick_kernel(
         other=0.0,
     ).to(tl.float32)
     token_cdf = tl.cumsum(values, axis=0)
-    selected_token = tl.argmax(
-        (token_cdf > target - preceding_mass).to(tl.int32),
-        axis=0,
-        tie_break_left=True,
-    )
+    selected_token = _positive_cdf_pick(values, token_cdf, target - preceding_mass, token_offsets, chunk_size)
     tl.store(samples + row, selected_chunk * chunk_size + selected_token)
 
 
@@ -168,7 +169,7 @@ def _categorical_pick_top_p_kernel(
     is int64 [S] selecting source rows; otherwise S=B and this pointer is unused.
     uniforms [S] and output samples [S] follow selected-row order. Grid (S,),
     called by sample_top_p() after normalize_top_p_for_sampling() has prepared
-    masses. Original token IDs, not sorted ranks, are written. See CDF TODO.
+    masses. Original token IDs, not sorted ranks, are written with the CDF guard.
     """
     sample_row = tl.program_id(0)
     row = (
@@ -185,12 +186,8 @@ def _categorical_pick_top_p_kernel(
     total = tl.sum(sums, axis=0)
     target = tl.load(uniforms + sample_row) * total
     chunk_cdf = tl.cumsum(sums, axis=0)
-    # TODO(CDF boundary): Apply the shared fix above _categorical_pick_kernel.
-    selected_chunk = tl.argmax(
-        (chunk_cdf > target).to(tl.int32),
-        axis=0,
-        tie_break_left=True,
-    )
+    # Keep a positive-support choice even at rounded CDF boundaries.
+    selected_chunk = _positive_cdf_pick(sums, chunk_cdf, target, chunk_offsets, chunk_block)
     preceding_mass = tl.sum(
         tl.where(chunk_offsets < selected_chunk, sums, 0.0), axis=0
     )
@@ -209,11 +206,7 @@ def _categorical_pick_top_p_kernel(
     ).to(tl.float32)
     values = tl.where(values >= cutoff, values, 0.0)
     token_cdf = tl.cumsum(values, axis=0)
-    selected_token = tl.argmax(
-        (token_cdf > target - preceding_mass).to(tl.int32),
-        axis=0,
-        tie_break_left=True,
-    )
+    selected_token = _positive_cdf_pick(values, token_cdf, target - preceding_mass, token_offsets, chunk_size)
     tl.store(samples + sample_row, selected_chunk * chunk_size + selected_token)
 
 
@@ -277,7 +270,7 @@ def _categorical_pick_second_proposal_kernel(
     token, chunk_sums is [B, C], and uniforms/samples are [B]. Grid (B,), called
     between residual summation and normalization by sample_conditional_residual.
     Sampling runs even for inactive rows; its ID must be ignored when the later
-    action flag is zero, including zero-mass rows. See CDF-boundary TODO.
+    action flag is zero, including zero-mass rows. Uses the shared CDF guard.
     """
     row = tl.program_id(0)
     chunk_offsets = tl.arange(0, chunk_block)
@@ -289,12 +282,8 @@ def _categorical_pick_second_proposal_kernel(
     total = tl.sum(sums, axis=0)
     target = tl.load(uniforms + row) * total
     chunk_cdf = tl.cumsum(sums, axis=0)
-    # TODO(CDF boundary): Apply the shared fix above _categorical_pick_kernel.
-    selected_chunk = tl.argmax(
-        (chunk_cdf > target).to(tl.int32),
-        axis=0,
-        tie_break_left=True,
-    )
+    # Zero-mass inactive rows are allowed; their token is ignored.
+    selected_chunk = _positive_cdf_pick(sums, chunk_cdf, target, chunk_offsets, chunk_block)
     preceding_mass = tl.sum(
         tl.where(chunk_offsets < selected_chunk, sums, 0.0), axis=0
     )
@@ -316,11 +305,7 @@ def _categorical_pick_second_proposal_kernel(
     values = tl.maximum(second - first, 0.0)
     values = tl.where(token_indices == selected, 0.0, values)
     token_cdf = tl.cumsum(values, axis=0)
-    selected_token = tl.argmax(
-        (token_cdf > target - preceding_mass).to(tl.int32),
-        axis=0,
-        tie_break_left=True,
-    )
+    selected_token = _positive_cdf_pick(values, token_cdf, target - preceding_mass, token_offsets, chunk_size)
     tl.store(samples + row, selected_chunk * chunk_size + selected_token)
 
 

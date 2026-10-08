@@ -5,6 +5,7 @@ External requests run one at a time; parallel LoopSpec lanes belong to one reque
 """
 
 import logging
+import os
 import signal
 from array import array
 from collections.abc import Sequence
@@ -362,7 +363,8 @@ def _run_request(
         params.max_new_tokens,
         sampling=sampling,
         generator=generator,
-        echo_ngram=(None if sampling is not None else runner.echo_ngram),
+        echo_ngram=(runner.echo_ngram if sampling is None or (
+            runner.echo_q1_tree_nodes > 0 and os.environ.get('LOOPSPEC_Q1_TREE_SAMPLING', '0') == '1') else None),
         echo_max_breadth=runner.echo_max_breadth,
         echo_chain_depth=runner.echo_chain_depth,
         echo_q1_graph_prefetch=runner.echo_q1_graph_prefetch,

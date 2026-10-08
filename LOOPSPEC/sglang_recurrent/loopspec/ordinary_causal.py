@@ -8,7 +8,7 @@ def configure_ouro_causal_defaults(config, args):
 
     Explicit WIDE=0 retains the old scheduler. Native LoopSpec, Raven and
     independent block/q2-tree experiments must not inherit the new default.
-    Sampling is already excluded by the q1-tree executor's request guard.
+    Stochastic trees require explicit opt-in and owned proposal distributions.
     """
     if (getattr(config, 'model_type', None) == 'ouro'
             and getattr(args, 'echo_q1_tree_nodes', 0)
@@ -33,17 +33,39 @@ def ordinary_causal_option(name, default):
     return os.environ.get(f'LOOPSPEC_{family}_ORDINARY_CAUSAL_{name}', default)
 
 
+def configure_block_pipeline_runtime(executor, *, tree, cache_only, sampling,
+                                     incompatible=False, value=None):
+    """Ablate scheduling, not q1 verification, kernels or captured arenas.
+
+    Call after feature validation/allocation, before the first decode cycle.
+    Optional q1 caches, repair policies and cost admission retain their setup;
+    the existing serial scheduler decides which of them has a live consumer.
+    The off arm uses one ordinary proposal lane per position, not a new target
+    path or an unverified multi-token commit. Default preserves all behavior.
+    """
+    value = os.environ.get('LOOPSPEC_Q1_TREE_BLOCK_PIPELINE', '1') if value is None else value
+    if value not in ('0', '1'):
+        raise ValueError('q1 block pipeline ablation must be 0 or 1')
+    executor.ordinary_causal_block_pipeline_enabled = value == '1'
+    if value == '0':
+        if (not tree or not cache_only or sampling or incompatible
+                or not executor.ordinary_causal_wide or not executor.ordinary_causal_active):
+            raise ValueError('block pipeline ablation requires greedy cache-only q1 trees '
+                             'with always-active ordinary arenas, no target/private/rollout paths')
+        executor.ordinary_causal_active = False
+
+
 def validate_ouro_causal(*, family, step_size, tree, block, sampling,
-                         pre_attention, post_attention, q2_tree, start):
+                         pre_attention, post_attention, q2_tree, start, stochastic_tree=False):
     """First Ouro port: existing q1 core-0 cache, never a private block task.
 
     Loop count is deliberately unrestricted. The fused q1 graph still only
     covers K=1; accepting K>1 would mislabel a partial state as a q1 endpoint.
     'off' captures exactly the same wide arenas for a serial scheduling control.
     """
-    if (family != 'ouro' or step_size != 1 or not tree or block or sampling
+    if (family != 'ouro' or step_size != 1 or not tree or block or sampling and not stochastic_tree
             or pre_attention or post_attention or q2_tree or start not in ('always', 'off')):
-        raise ValueError('Ouro causal wavefront requires greedy K1 q1 trees, attention-free pre/post, '
+        raise ValueError('Ouro causal wavefront requires greedy or explicitly supported stochastic K1 q1 trees, attention-free pre/post, '
                          'no independent block/q2-tree; start must be always or off')
 
 

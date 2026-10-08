@@ -10,11 +10,19 @@ from __future__ import annotations
 from collections import Counter, OrderedDict, deque
 from dataclasses import dataclass
 from pathlib import Path
+from time import perf_counter
 from typing import Hashable, Protocol, Sequence
 
 import torch
 
 from .q1_evidence import Q1TopKEvidence, proposal_result
+
+
+def parse_ngram_history_flag(value: str) -> bool:
+    """Only historical token proposals, not contextual q1-logit indexing."""
+    if value not in ('0', '1'):
+        raise ValueError('q1 n-gram history switch must be 0 or 1')
+    return value == '1'
 
 
 class EchoQ1TwoTierMemory:
@@ -41,7 +49,25 @@ class EchoQ1TwoTierMemory:
         track_context_origins: bool = False,
         computed_logits_mode: str = 'off',
         context_witness_mode: str = 'off',
+        history_enabled: bool = True,
+        q1_update_timing: str = 'early',
+        track_update_timing: bool = False,
     ):
+        from .q1_update_timing import Q1UpdateTimingLedger, parse_q1_update_timing
+        self.q1_update_timing = parse_q1_update_timing(q1_update_timing)
+        # A timing treatment must not remove the original full-prefix commit
+        # validation just because provisional caches are no longer allocated.
+        self._validate_retained_context_on_commit = (
+            online_updates and promote_topk and allow_branch_overlay
+            and any(mode != 'off' for mode in (
+                computed_logits_mode, future_logits_mode, context_witness_mode)))
+        # Readouts/graphs/lane progress remain unchanged. These switches act
+        # on proposal publication, across ALL early q1-cache channels.
+        promote_topk = promote_topk and self.q1_update_timing != 'history_only'
+        allow_branch_overlay = allow_branch_overlay and self.q1_update_timing == 'early'
+        self.update_timing_ledger = Q1UpdateTimingLedger() if track_update_timing else None
+        if not isinstance(history_enabled, bool):
+            raise ValueError('q1 historical n-gram enablement must be boolean')
         if ngram < 2:
             raise ValueError("q1 tree n-gram must be at least 2")
         if history_span is not None and history_span < ngram:
@@ -53,6 +79,11 @@ class EchoQ1TwoTierMemory:
         self.automaton = automaton
         self.ngram = ngram
         self.history_span = ngram if history_span is None else history_span
+        self.history_enabled = history_enabled
+        self.history_seed_patterns = 0
+        self.history_commit_patterns = 0
+        self.history_retrieval_calls = 0
+        self.history_disabled_root_fallbacks = 0
         self.online_updates = online_updates
         self.promote_topk = promote_topk
         self.allow_branch_overlay = allow_branch_overlay
@@ -126,15 +157,18 @@ class EchoQ1TwoTierMemory:
         self._precommit_overlay_lookups: dict[
             tuple[int, ...], list[tuple[tuple[int, ...], int]]
         ] = {}
-        for start in range(len(self.committed_tokens) - ngram + 1):
+        seed_starts = range(len(self.committed_tokens) - ngram + 1) if history_enabled else ()
+        for start in seed_starts:
             window = self.committed_tokens[start : start + ngram]
             automaton.insert(window)
+            self.history_seed_patterns += 1
             prefix = tuple(window[:-1])
             self.verified_contexts.add(prefix)
             self.verified_context_support[prefix] += 1
-        if self.history_span > ngram:
+        if history_enabled and self.history_span > ngram:
             for start in range(len(self.committed_tokens) - self.history_span + 1):
                 automaton.insert(self.committed_tokens[start : start + self.history_span])
+                self.history_seed_patterns += 1
         automaton.build()
 
     def stage_path(
@@ -153,6 +187,8 @@ class EchoQ1TwoTierMemory:
 
     def history_support(self, context: Sequence[int]) -> int:
         """Count verified continuations for the current n-gram prefix."""
+        if not self.history_enabled:
+            return 0
         key = tuple(map(int, context[-(self.ngram - 1) :]))
         return self.verified_context_support[key]
 
@@ -165,6 +201,8 @@ class EchoQ1TwoTierMemory:
         history_span-1 preceding tokens can match before the queried root.
         This cutoff is NOT used for q1 logits, attention, position or KV.
         """
+        if not self.history_enabled:
+            return
         if rebuild_links:
             self.automaton.build()
             self.history_rebuilds += 1
@@ -177,6 +215,17 @@ class EchoQ1TwoTierMemory:
         self.automaton.trans_tokens(preceding)
 
     def retrieve_history(self, context, budget, is_chain, *, rebuild_links=False, tail_match=False):
+        if not self.history_enabled:
+            if not context or budget < 1:
+                raise ValueError('history-free draft needs a root and positive node budget')
+            self.history_disabled_root_fallbacks += 1
+            root = int(context[-1])
+            # The already-known input root is mandatory, not a historical
+            # proposal. Existing q1-logit refill owns every descendant. Keep
+            # the legacy root source label: tree validation/counters include
+            # the input root in "history" even when no history was retrieved.
+            return _DraftBufferData([root], [0], [[root]], [[1]], [[0]], ['history'])
+        self.history_retrieval_calls += 1
         self.prepare_history_match(context, rebuild_links=rebuild_links, tail_match=tail_match)
         return self.automaton.retrieve(context[-1], budget, is_chain)
 
@@ -188,14 +237,22 @@ class EchoQ1TwoTierMemory:
         self, context, branch_overlay=(), *, current_cycle=None,
         record_lookup=True, _evidence=False,
     ):
-        witness = self.context_witness
+        witness = self.context_witness if self.q1_update_timing == 'early' else None
         if witness is None:
-            return self._lookup_topk_base(context, branch_overlay, current_cycle=current_cycle,
+            result = self._lookup_topk_base(context, branch_overlay, current_cycle=current_cycle,
                 record_lookup=record_lookup, _evidence=_evidence)
-        baseline = self._lookup_topk_base(context, branch_overlay, current_cycle=current_cycle,
-            record_lookup=record_lookup, _evidence=True)
-        result = witness.choose(context, baseline, cycle=current_cycle, record=record_lookup)
-        return result if _evidence else (result.row, result.source)
+        else:
+            baseline = self._lookup_topk_base(context, branch_overlay, current_cycle=current_cycle,
+                record_lookup=record_lookup, _evidence=True)
+            chosen = witness.choose(context, baseline, cycle=current_cycle, record=record_lookup)
+            result = chosen if _evidence else (chosen.row, chosen.source)
+        if record_lookup and self.update_timing_ledger is not None:
+            row, source = (result.row, result.source) if _evidence else result
+            started = perf_counter()
+            self.update_timing_ledger.lookup(context, row, source, cycle=current_cycle,
+                committed_row=self._topk_by_context.get(self.context_key(context)))
+            self.update_timing_ledger.host_seconds += perf_counter() - started
+        return result
 
     def _lookup_topk_base(
         self,
@@ -206,12 +263,14 @@ class EchoQ1TwoTierMemory:
         _evidence: bool = False,
     ) -> tuple[tuple[int, ...] | None, str | None]:
         """Prefer exact future inputs, then current-branch contextual rows."""
-        if self.computed_logits is not None:
+        if self.q1_update_timing == 'history_only':
+            return proposal_result(None, None, evidence=_evidence)
+        if self.computed_logits is not None and self.q1_update_timing == 'early':
             computed = self.computed_logits.lookup(context, cycle=current_cycle, record=record_lookup)
             if computed is not None:
                 return proposal_result(computed, 'computed', evidence=_evidence,
                     matched_tokens=len(context), scope='full_context')
-        if self.future_logits is not None:
+        if self.future_logits is not None and self.q1_update_timing == 'early':
             future = self.future_logits.lookup(context, cycle=current_cycle, record=record_lookup)
             if future is not None:
                 return proposal_result(future, 'future', evidence=_evidence,
@@ -394,7 +453,8 @@ class EchoQ1TwoTierMemory:
         *, cycle: int | None = None,
     ) -> None:
         """Promote one final-committed q1 row, then insert its new n-gram."""
-        if (self.future_logits is not None or self.computed_logits is not None
+        if (self._validate_retained_context_on_commit
+                or self.future_logits is not None or self.computed_logits is not None
                 or self.context_witness is not None):
             retained = tuple(map(int, context))
             offset = len(self.committed_tokens) - len(retained)
@@ -412,6 +472,11 @@ class EchoQ1TwoTierMemory:
             if self.context_witness is not None:
                 self.context_witness.prune(retained + (int(next_token),))
         self.committed_tokens.append(next_token)
+        if self.update_timing_ledger is not None:
+            started = perf_counter()
+            self.update_timing_ledger.commit(context, q1_topk, next_token, cycle=cycle,
+                promoted=self.online_updates and self.promote_topk and bool(q1_topk))
+            self.update_timing_ledger.host_seconds += perf_counter() - started
         if not self.online_updates:
             return
         if q1_topk and self.promote_topk:
@@ -454,14 +519,17 @@ class EchoQ1TwoTierMemory:
                     while len(self._suffix_rows) > self.max_context_rows:
                         self._suffix_rows.popitem(last=False)
             self.promoted_topk_rows += 1
-        if len(self.committed_tokens) >= self.ngram:
+        if self.history_enabled and len(self.committed_tokens) >= self.ngram:
             window = self.committed_tokens[-self.ngram :]
             self.automaton.insert(window)
+            self.history_commit_patterns += 1
             prefix = tuple(window[:-1])
             self.verified_contexts.add(prefix)
             self.verified_context_support[prefix] += 1
-        if self.history_span > self.ngram and len(self.committed_tokens) >= self.history_span:
+        if (self.history_enabled and self.history_span > self.ngram
+                and len(self.committed_tokens) >= self.history_span):
             self.automaton.insert(self.committed_tokens[-self.history_span :])
+            self.history_commit_patterns += 1
 
 
 @dataclass(slots=True)

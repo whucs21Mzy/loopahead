@@ -42,6 +42,7 @@ class PrefetchedQ1Node:
     coverage_root: bool | None = None
     native_tail: bool = False  # Real own-context q1, not an automaton guess.
     q1_read_bound: int | None = None  # Actual producer's FINAL-prefix read bound.
+    proposal_state: Any = None  # Owned CUDA q1 probabilities; stochastic only.
 
 
 @dataclass(frozen=True)
@@ -514,6 +515,9 @@ def _fill_raven_ordinary_q1_suffix_single(executor, following, parents, next_bra
             raise RuntimeError('ordinary causal cached q1 identity changed')
         current.stage = executor.schedule.proposal_stage + 1
         current.first_token, current.q1_topk = cached.prediction, cached.q1_topk
+        if getattr(executor, '_stochastic_q1_tree', False) and cached.proposal_state is None:
+            raise RuntimeError('causal-wide stochastic q1 lost proposal probabilities')
+        current.first_state = cached.proposal_state
         executor.q1_tree_reused_rows += 1
         record_use = getattr(executor, 'record_tree_cache_use', None)
         if callable(record_use):

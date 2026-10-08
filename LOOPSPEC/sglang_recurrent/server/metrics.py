@@ -49,6 +49,8 @@ def log_decode_metrics(
             if key.startswith(('q1_tree_final_yield_', 'q1_tree_row_pruning_', 'q1_tree_cost_')):
                 metrics[key] = value
         for key, value in loopspec_stats.items():
+            if key == 'q1_tree_stochastic':
+                metrics[key] = value
             if key.startswith(('ouro_root_repairs_', 'ouro_final_critical_', 'stable_wavefront_', 'causal_group_attention_', 'q1_state_reuse_', 'q1_final_prefix_', 'q1_tree_survival_', 'q1_tree_continuous_', 'q1_tree_ancestor_', 'q1_tree_root_', 'q1_tree_anchor_', 'q1_tree_coverage_', 'q1_tree_sibling_', 'q1_sibling_cache_', 'q1_repair_coverage_', 'q1_materialize_', 'joint_core_', 'joint_post_', 'committed_', 'ordinary_conflict_', 'ordinary_causal_', 'ordinary_repair_')):
                 metrics[key] = value
         # First-stage acceptances are all verifications minus rejections.

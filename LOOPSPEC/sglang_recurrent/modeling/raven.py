@@ -136,6 +136,23 @@ class MaterializedOlmoDecoderLayer(Olmo2DecoderLayer):
         from .olmo_qk_rope import install_olmo_qk_norm_rope
         install_olmo_qk_norm_rope(attention)
         self.mlp.act_fn._forward_method = self.mlp.act_fn.forward_native
+        from .olmo_silu import install_olmo_silu
+        install_olmo_silu(self.mlp.act_fn)
+        flag = os.environ.get('LOOPSPEC_OLMO_POST_RESIDUAL', '0')
+        if flag not in ('0', '1'):
+            raise ValueError('OLMo post-residual fusion must be 0/1')
+        self._olmo_post_residual = flag == '1'
+
+    def forward(self, positions, hidden_states, forward_batch):
+        if not self._olmo_post_residual:
+            return super().forward(positions, hidden_states, forward_batch)
+        from .olmo_post_residual import post_norm_and_residual
+        out = self.self_attn(positions, hidden_states, forward_batch)
+        hidden_states = post_norm_and_residual(
+            self.post_attention_layernorm, out, hidden_states)
+        out = self.mlp(hidden_states)
+        return post_norm_and_residual(self.post_feedforward_layernorm, out,
+                                       hidden_states, residual_first=True)
 
 
 class RavenSandwichDecoderLayer(LlamaDecoderLayer):

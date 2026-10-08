@@ -11,6 +11,7 @@ import argparse
 import hashlib
 import http.client
 import json
+import math
 import os
 import re
 import signal
@@ -157,6 +158,8 @@ def main() -> None:
     parser.add_argument("--prefill-buffer-tokens", type=int,
                         help="Set SGLang chunked-prefill/eager input capacity for full-prompt recurrent prefill")
     parser.add_argument("--lengths", type=int, nargs="+", default=[64, 256, 512])
+    parser.add_argument('--temperature', type=float, default=0.0)
+    parser.add_argument('--sampling-seed', type=int, default=1234)
     parser.add_argument("--modes", nargs="+", default=["native", "static2", "online2"])
     parser.add_argument(
         "--first", type=int, default=1,
@@ -286,6 +289,8 @@ def main() -> None:
         help="number of reference completion IDs to append to the saved prompt IDs",
     )
     args = parser.parse_args()
+    if not math.isfinite(args.temperature) or args.temperature < 0:
+        parser.error('temperature must be finite and nonnegative')
     if args.eos_token_ids and (not args.respect_eos or any(x < 0 for x in args.eos_token_ids)):
         parser.error("--eos-token-ids requires --respect-eos and nonnegative IDs")
     manifest_rows = None
@@ -612,6 +617,8 @@ def main() -> None:
         "prompt_count": len(prompts),
         "prompt_limit": args.prompt_limit,
         "prompt_ids": args.prompt_ids,
+        "temperature": args.temperature,
+        "sampling_seed": args.sampling_seed,
         "branch_overlay_delay_cycles_by_mode": {
             mode: 1 if mode == "online16commitdelay1"
             else 2 if mode == "online16commitdelay2"
@@ -871,7 +878,10 @@ def main() -> None:
                             payload = {
                                 "rid": "echo-q1-" + uuid.uuid4().hex,
                                 "sampling_params": {
-                                    "max_new_tokens": length, "temperature": 0,
+                                    "max_new_tokens": length, "temperature": args.temperature,
+                                    "top_p": 1.0,
+                                    "top_k": -1,
+                                    "sampling_seed": args.sampling_seed + repeat * len(prompts) + prompt_id,
                                     "ignore_eos": not args.respect_eos,
                                 },
                             }
@@ -879,6 +889,14 @@ def main() -> None:
                                 payload["sampling_params"]["stop_token_ids"] = args.eos_token_ids
                             if manifest_rows is not None:
                                 payload["input_ids"] = manifest_rows[prompt_id]["input_ids"]
+                                # Optional task-owned stop strings, shared by all arms.
+                                # Ordinary prompt manifests retain their old behavior.
+                                until = manifest_rows[prompt_id].get("until")
+                                if until is not None:
+                                    if (not isinstance(until, list)
+                                            or any(not isinstance(s, str) or not s for s in until)):
+                                        raise ValueError("manifest until must be a list of nonempty strings")
+                                    payload["sampling_params"]["stop"] = until
                             elif replay_prefix is None:
                                 payload["text"] = prompt
                             else:

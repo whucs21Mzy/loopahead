@@ -115,6 +115,7 @@ def test_q2_overlay_preserves_q1_head_without_authoritative_insert():
     ex.echo_q1_tree_overlay_delay_cycles = 0
     ex.tree_max_breadth = 4
     ex.metrics = {"pipeline_cycles": 4}
+    ex.decisions = NS(topk_offset=1)
     ex.ordinary_q1_topk_rows = ex.ordinary_q2_topk_rows = ex.ordinary_q2_topk_changed_rows = 0
     lane = PipelineLane(stage=3, index=1, token=3, context=(1, 2, 3))
     ex._record_endpoint_topk(lane, "q1", [7, 7, 8, 9, 10])

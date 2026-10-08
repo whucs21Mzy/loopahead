@@ -84,7 +84,23 @@ def select_greedy_path_gpu(
     if paths.shape[0] != path_lengths.numel() or logits.shape[0] < tokens.numel():
         raise ValueError("q1 tree path metadata does not match logits")
     predictions = logits[: tokens.numel()].argmax(dim=-1).to(torch.int32)
-    output = torch.empty(max_accept + 2, device=logits.device, dtype=torch.int32)
+    return select_prediction_path_gpu(predictions, tokens, paths, path_lengths, max_accept)
+
+
+def select_prediction_path_gpu(predictions, tokens, paths, path_lengths, max_accept):
+    """Follow one preselected (greedy OR sampled) next token per real input.
+
+    Tree length only controls cached computation, never final acceptance.
+    Sampling callers must retain each input's full proposal distribution for
+    the later target p/q test. Never pick a path by target acceptance length.
+    """
+    if not all(x.is_cuda for x in (predictions, tokens, paths, path_lengths)):
+        raise ValueError('q1 path selection requires CUDA tensors')
+    if predictions.ndim != 1 or predictions.numel() != tokens.numel():
+        raise ValueError('one prediction per real tree input is required')
+    if not 1 <= max_accept <= paths.shape[1]:
+        raise ValueError('max_accept must fit the tree path width')
+    output = torch.empty(max_accept + 2, device=predictions.device, dtype=torch.int32)
     _select_greedy_path_kernel[(1,)](
         predictions, tokens, paths, path_lengths, output,
         paths.shape[0], paths.shape[1], max_accept,

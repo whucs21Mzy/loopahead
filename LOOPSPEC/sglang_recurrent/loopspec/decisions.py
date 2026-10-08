@@ -52,8 +52,8 @@ class DecisionReadback:
     staging another batch. This is not a multi-thread/multi-stream queue.
     """
 
-    def __init__(self, max_rows: int, device: torch.device | str) -> None:
-        """Allocate pinned CPU storage for up to max_rows five-integer decisions.
+    def __init__(self, max_rows: int, device: torch.device | str, *, max_columns: int = 5) -> None:
+        """Allocate pinned CPU storage for max_rows decisions (five columns by default).
 
         max_rows is the internal lane capacity, not external request count.
         device must describe CUDA. The event binds when recorded; the caller
@@ -61,7 +61,10 @@ class DecisionReadback:
         """
         if torch.device(device).type != "cuda":
             raise RuntimeError("LoopSpec decision readback requires CUDA")
-        self.host = torch.empty(max_rows * 5, dtype=torch.int64, pin_memory=True)
+        if max_columns < 1:
+            raise ValueError('decision readback needs a positive column capacity')
+        self.max_rows, self.max_columns = max_rows, max_columns
+        self.host = torch.empty(max_rows * max_columns, dtype=torch.int64, pin_memory=True)
         self.ready = torch.cuda.Event()
         self.last_wait_seconds = 0.0
         self.calls = 0
@@ -76,6 +79,8 @@ class DecisionReadback:
         ensures capacity and does not overwrite the source before the copy.
         """
         rows, columns = decisions.shape
+        if rows > self.max_rows or columns > self.max_columns:
+            raise ValueError('decision readback capacity exceeded')
         target = self.host[: rows * columns].view(rows, columns)
         target.copy_(decisions, non_blocking=True)
         # Record after the copy so read() waits for CPU-visible results, not

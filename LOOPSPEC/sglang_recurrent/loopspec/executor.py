@@ -256,6 +256,13 @@ class LosslessLoopSpecExecutor:
             raise ValueError("q1 tree history support must be positive")
         self.echo_q1_tree_min_history_support = echo_q1_tree_min_history_support
         self.echo_q1_tree = echo_q1_tree_nodes > 0
+        self._stochastic_q1_tree = bool(self.echo_q1_tree and sampling is not None
+            and os.environ.get('LOOPSPEC_Q1_TREE_SAMPLING', '0') == '1')
+        if self.echo_q1_tree and sampling is not None and not self._stochastic_q1_tree:
+            raise ValueError('stochastic q1 trees require explicit LOOPSPEC_Q1_TREE_SAMPLING=1')
+        if self._stochastic_q1_tree and (echo_q1_block_commit or echo_q1_block_consume
+                or echo_q2_tree_prefetch or echo_q1_tree_target_logits):
+            raise ValueError('stochastic trees support ordinary cached q1 paths, not greedy target blocks/q2 trees')
         self.echo_q1_tree_rebalance16 = (
             os.environ.get("LOOPSPEC_Q1_TREE_REBALANCE16") == "1"
         )
@@ -443,13 +450,15 @@ class LosslessLoopSpecExecutor:
             "LOOPSPEC_ECHO_UPDATE_LEVELS", "").split(",")))
         if not update_levels <= {"q1", "q2", "final"}:
             raise ValueError("ECHO update levels must be q1, q2, final")
-        if update_levels and (not self.echo_q1_tree or sampling is not None):
+        if update_levels and (not self.echo_q1_tree or sampling is not None and not self._stochastic_q1_tree):
             raise ValueError("multi-level ECHO updates require greedy q1-tree mode")
+        if self._stochastic_q1_tree and update_levels - {'q1'}:
+            raise ValueError('stochastic tree updates currently support q1 only')
         if "q2" in update_levels and (schedule.second_stage is None or echo_q2_tree_prefetch):
             raise ValueError("q2 logit updates require an ordinary q2 endpoint")
         self.echo_q1_tree_target_logits = echo_q1_tree_target_logits or "final" in update_levels
         self.echo_ordinary_q1_topk = (
-            self.echo_q1_tree and sampling is None
+            self.echo_q1_tree and (sampling is None or self._stochastic_q1_tree)
             and ("q1" in update_levels or os.environ.get("LOOPSPEC_ECHO_ORDINARY_Q1_TOPK", "0") == "1")
         )
         if (self._q1_tree_computed_mode != 'off' or self._q1_tree_witness_mode != 'off') and (sampling is not None
@@ -483,6 +492,16 @@ class LosslessLoopSpecExecutor:
         )
         if self.echo_q1_tree_overlay_delay_cycles < 0:
             raise ValueError("q1 tree overlay delay must be nonnegative")
+        from .q1_update_timing import parse_q1_update_timing
+        self.q1_tree_update_timing = parse_q1_update_timing(
+            os.environ.get('LOOPSPEC_Q1_TREE_LOGIT_UPDATE_TIMING', 'early'))
+        timing_ledger = os.environ.get('LOOPSPEC_Q1_TREE_UPDATE_TIMING_LEDGER', '0')
+        if timing_ledger not in ('0', '1'):
+            raise ValueError('q1 update timing ledger switch must be 0 or 1')
+        self.q1_tree_update_timing_ledger = timing_ledger == '1'
+        if self.q1_tree_update_timing != 'early' and (
+                not self.echo_q1_tree or sampling is not None or update_levels != {'q1'}):
+            raise ValueError('q1 update timing ablation requires greedy full-target q1-only updates')
         self.echo_q1_tree_early_launch = echo_q1_tree_early_launch
         self.echo_q1_block_consume = echo_q1_block_consume
         # Legacy Raven caches selected states/KV and births one ordinary lane
@@ -494,6 +513,7 @@ class LosslessLoopSpecExecutor:
                 raise ValueError('select one model-specific causal wavefront configuration')
             validate_ouro_causal(family=runner.model.spec.family, step_size=schedule.step_size,
                 tree=self.echo_q1_tree, block=echo_q1_block_consume, sampling=sampling is not None,
+                stochastic_tree=self._stochastic_q1_tree,
                 pre_attention=bool(runner.model.attention_layers['pre']),
                 post_attention=bool(runner.model.attention_layers['post']), q2_tree=echo_q2_tree_prefetch,
                 start=ordinary_causal_option('START', 'always'))
@@ -501,6 +521,8 @@ class LosslessLoopSpecExecutor:
             and (getattr(graph_runner, 'raven_q1_tree_parallel', False) or self.ouro_causal_wide)
             and (not echo_q1_block_consume or os.environ.get(
                 'LOOPSPEC_RAVEN_BLOCK_CACHE_ONLY', '1') == '1'))
+        if self._stochastic_q1_tree and not self.q1_tree_cache_only:
+            raise ValueError('stochastic q1 trees need native parallel cache-only verification')
         self.ordinary_two_cycle = os.environ.get("LOOPSPEC_RAVEN_ORDINARY_TWO_CYCLE", "0") == "1"
         self.ordinary_causal_wide = ordinary_causal_enabled()
         causal_start = ordinary_causal_option('START', 'always' if self.ouro_causal_wide else 'block')
@@ -569,7 +591,7 @@ class LosslessLoopSpecExecutor:
             raise ValueError('ordinary patch fusion requires the critical committed-root policy')
         if self.ordinary_causal_wide and (
                 (not getattr(graph_runner, 'raven_q1_tree_parallel', False) and not self.ouro_causal_wide)
-                or not self.echo_q1_tree or sampling is not None or echo_q2_tree_prefetch
+                or not self.echo_q1_tree or sampling is not None and not self._stochastic_q1_tree or echo_q2_tree_prefetch
                 or self.ordinary_two_cycle
                 or int(os.environ.get('LOOPSPEC_RAVEN_PRIVATE_STAIRCASE_CYCLES', '0'))
                 or q1_block_diagnostics_enabled()):
@@ -1069,9 +1091,13 @@ class LosslessLoopSpecExecutor:
         self._branch_parents: dict[int, int | None] = {0: None}
         self._tree_known_lanes: dict[int, PipelineLane] = {}
         self._tree_root_policy = os.environ.get('LOOPSPEC_Q1_TREE_ROOT_POLICY', 'birth')
+        self._stochastic_root_evidence = os.environ.get(
+            'LOOPSPEC_Q1_TREE_STOCHASTIC_ROOT_EVIDENCE', 'q1')
+        if self._stochastic_root_evidence not in {'legacy', 'q1'}:
+            raise ValueError('stochastic root evidence must be legacy/q1')
         if self._tree_root_policy not in {'birth', 'q1_frontier', 'q2_frontier', 'reliable', 'committed'}:
             raise ValueError('unknown q1 tree root policy')
-        if self._tree_root_policy != 'birth' and (sampling is not None or not self.echo_q1_tree):
+        if self._tree_root_policy != 'birth' and (sampling is not None and not self._stochastic_q1_tree or not self.echo_q1_tree):
             raise ValueError('deferred tree roots require greedy q1 tree verification')
         self._tree_selecting_root = False
         if self._q1_tree_anchor_mode != 'off' and (
@@ -1098,10 +1124,15 @@ class LosslessLoopSpecExecutor:
         self._committed_cycle_sizes = {}
         self._committed_q1_compared = self._committed_q1_matched = 0
         self._tree_ancestor_policy = os.environ.get("LOOPSPEC_Q1_TREE_ANCESTOR_GATE", "off")
-        if self._tree_ancestor_policy not in {"off", "q2_consistent", "q2_confirmed"}:
+        if self._tree_ancestor_policy not in {"off", "q2_consistent", "q2_confirmed", "q1_consistent"}:
             raise ValueError("unknown q1 tree ancestor gate")
-        if self._tree_ancestor_policy != "off" and sampling is not None:
+        if (self._tree_ancestor_policy != "off" and sampling is not None
+                and self._tree_ancestor_policy != 'q1_consistent'):
             raise ValueError("q2 ancestry admission currently requires greedy decisions")
+        if self._tree_ancestor_policy == 'q1_consistent' and (
+                not self.echo_q1_tree or self._stochastic_q1_tree
+                and self._stochastic_root_evidence != 'q1'):
+            raise ValueError('q1 ancestry admission requires q1 evidence')
         self._tree_ancestor_counts = dict(checked=0, conflict_skipped=0, pending_block_skipped=0,
             unconfirmed_skipped=0, agreeing_edges=0, conflicting_edges=0, unknown_edges=0)
         self._tree_structure_enabled = os.environ.get('LOOPSPEC_Q1_TREE_STRUCTURE_LEDGER', '0') == '1'
@@ -1137,10 +1168,11 @@ class LosslessLoopSpecExecutor:
             raise ValueError('FINAL-yield budget must be off/cap')
         self._q1_final_yield_budget = None
         if final_yield_mode == 'cap':
-            if (not self.echo_q1_tree or sampling is not None or self._q1_tree_budget is not None
+            if (not self.echo_q1_tree or sampling is not None and not self._stochastic_q1_tree
+                    or self._q1_tree_budget is not None
                     or echo_q1_block_commit or echo_q1_block_consume or echo_q2_tree_prefetch
                     or self._joint_tree_budget_mode != 'off'):
-                raise ValueError('FINAL-yield budget needs ordinary greedy q1 trees without other budget controllers')
+                raise ValueError('FINAL-yield budget needs ordinary q1 trees without other budget controllers')
             from .final_yield_budget import FinalYieldTreeBudget
             self._q1_final_yield_budget = FinalYieldTreeBudget(echo_q1_tree_nodes,
                 graph_runner.q1_tree_graph_widths,
@@ -1246,6 +1278,14 @@ class LosslessLoopSpecExecutor:
         self.q1_tree_finish_host_seconds = 0.0
         self.max_new_tokens = max_new_tokens
         self.tree_ngram = echo_ngram
+        from .echo_tree import parse_ngram_history_flag
+        self.q1_tree_ngram_history_enabled = parse_ngram_history_flag(
+            os.environ.get('LOOPSPEC_Q1_TREE_NGRAM_HISTORY', '1'))
+        if not self.q1_tree_ngram_history_enabled and not self.echo_q1_tree:
+            raise ValueError('n-gram history ablation requires a q1 tree; do not disable ECHO itself')
+        if (not self.q1_tree_ngram_history_enabled
+                and self._tail_source_mode in ('history', 'hybrid')):
+            raise ValueError('n-gram history ablation cannot use historical tail proposals')
         self.tree_max_breadth = echo_max_breadth
         self.q1_tree_target_only_promotions = 0
         self.q1_tree_target_changed_rows = 0
@@ -1281,6 +1321,9 @@ class LosslessLoopSpecExecutor:
             )
         self._state_slots = _StateSlotPool(state_bank_capacity)
         self.request = RecurrentRequest(runner, prompt_ids, max_new_tokens)
+        if self._stochastic_q1_tree:
+            self.request.q1_tree_sampling = dict(sampling)
+            self.request.q1_tree_generator = generator
         stable = getattr(graph_runner, 'raven_stable_wavefront', None)
         self._stable_wavefront = bool(stable is not None and stable.enabled)
         if self._stable_wavefront and (sampling is not None or echo_q1_block_consume
@@ -1294,6 +1337,7 @@ class LosslessLoopSpecExecutor:
         if self.request.q1_final_prefix_policy is not None:
             from .q1_final_prefix import validate_prefix_runtime
             validate_prefix_runtime(sampling=sampling is not None,
+                stochastic_tree=self._stochastic_q1_tree,
                 tree=self.echo_q1_tree, parallel_tree=getattr(graph_runner, 'raven_q1_tree_parallel', False),
                 block=echo_q1_block_commit or echo_q1_block_consume,
                 two_cycle=self.ordinary_two_cycle, patch=self.ordinary_patch_batches,
@@ -1476,6 +1520,7 @@ class LosslessLoopSpecExecutor:
                 sampling,
                 runner.loopspec_categorical_sampler,
                 generator=generator,
+                q1_topk_width=min(echo_max_breadth, 4) if self.echo_ordinary_q1_topk else 0,
             )
         self._parent_decisions = (
             GreedyDecisionPolicy(
@@ -1507,6 +1552,15 @@ class LosslessLoopSpecExecutor:
                 schedule.max_rows, runner.device, target_topk_width=self.decisions.target_topk_width)
         self.q1_block_parent_decision_wait_seconds = 0.0
 
+        from .ordinary_causal import configure_block_pipeline_runtime
+        configure_block_pipeline_runtime(self, tree=self.echo_q1_tree,
+            cache_only=self.q1_tree_cache_only, sampling=sampling is not None,
+            incompatible=bool(echo_q1_block_consume or echo_q1_block_commit
+                or echo_q2_tree_prefetch or self.ordinary_two_cycle
+                or private_cycles or self.ordinary_patch_batches
+                or self.ordinary_coalesced_passes or self._q1_tree_bonus_probe
+                or self._q1_tree_native_tail_steps))
+
         if echo_q1_graph_prefetch:
             self.decisions.defer_verified_history = True
 
@@ -1534,6 +1588,9 @@ class LosslessLoopSpecExecutor:
                 promote_topk=not echo_q1_tree_history_only,
                 allow_branch_overlay=not echo_q1_tree_committed_logits_only,
                 history_span=self.echo_q1_tree_history_span,
+                history_enabled=self.q1_tree_ngram_history_enabled,
+                q1_update_timing=self.q1_tree_update_timing,
+                track_update_timing=self.q1_tree_update_timing_ledger,
                 branch_overlay_delay_cycles=self.echo_q1_tree_overlay_delay_cycles,
                 suffix_backoff=self._q1_tree_suffix_backoff,
                 suffix_min_support=self._q1_tree_suffix_support,
@@ -1794,7 +1851,11 @@ class LosslessLoopSpecExecutor:
         if context[:known] != lane.context[:known]:
             return dict(agreeing=0, conflicting=1, unknown=0, committed_edges=0)
         return ancestor_evidence(lane, self._tree_known_lanes, self.schedule.second_stage,
-            committed_length=getattr(self, '_tree_committed_length', None))
+            committed_length=getattr(self, '_tree_committed_length', None),
+            proposal_stage=(self.schedule.proposal_stage if
+                getattr(self, '_tree_ancestor_policy', 'off') == 'q1_consistent' or
+                getattr(self, '_stochastic_q1_tree', False) and
+                getattr(self, '_stochastic_root_evidence', 'q1') == 'q1' else None))
 
     def select_next_q1_tree_root(self, lanes, committed_length, committed_context):
         """Choose one real stage0 root after final decisions and rejection pruning.
@@ -1825,7 +1886,10 @@ class LosslessLoopSpecExecutor:
             candidate = root_candidate_score(lane, self._tree_known_lanes,
                 second_stage=self.schedule.second_stage, proposal_stage=self.schedule.proposal_stage,
                 final_stage=self.schedule.stages - 1, committed_length=committed_length,
-                committed_context=committed_context, policy=policy)
+                committed_context=committed_context, policy=policy,
+                stochastic_proposals=(getattr(self, '_tree_ancestor_policy', 'off') == 'q1_consistent'
+                    or getattr(self, '_stochastic_q1_tree', False) and
+                    getattr(self, '_stochastic_root_evidence', 'q1') == 'q1'))
             if candidate is not None:
                 receipt = self._computed_q1_anchor(lane) if anchored else None
                 if anchored and self._q1_tree_anchor_mode == 'only' and receipt is None:
@@ -2288,7 +2352,10 @@ class LosslessLoopSpecExecutor:
         if counts is not None and lane.q1_tree_logit_overlay is not previous:
             counts['cached_root_overlay_publications'] = counts.get('cached_root_overlay_publications', 0) + 1
         self.record_tree_cache_use(lane)
-        result = PipelineResult(state=cached.state, prediction=cached.prediction, proposed=True)
+        if getattr(self, '_stochastic_q1_tree', False) and cached.proposal_state is None:
+            raise RuntimeError('cached stochastic q1 lost its proposal probabilities')
+        result = PipelineResult(state=cached.state, prediction=cached.prediction, proposed=True,
+            proposal_state=cached.proposal_state)
         if getattr(self, '_q1_state_reuse', None) is not None and cached.q1_read_bound is not None:
             self._remember_completed_q1(lane, cached.state, cached.prediction,
                 read_bound=cached.q1_read_bound, roles=cached.role_kv_slots, source='tree')
@@ -2350,7 +2417,7 @@ class LosslessLoopSpecExecutor:
             sibling_audit.observe(lane, kind, int(decision[0]),
                 cycle=self.metrics['pipeline_cycles'] + 1, parents=self._branch_parents)
         if kind == "q1" and getattr(self, "echo_ordinary_q1_topk", False):
-            lane.q1_topk = tuple(decision[1:])
+            lane.q1_topk = tuple(decision[getattr(self.decisions, 'topk_offset', 1):])
             self._publish_computed_q1(lane.context, lane.index, lane.token, lane.q1_topk,
                                       source='ordinary', prediction=int(decision[0]))
             self.extend_q1_tree_overlay(lane, lane)
@@ -2659,6 +2726,8 @@ class LosslessLoopSpecExecutor:
                 coverage_cohort=(pending.future_root_lane.branch, pending.future_root_lane.index),
                 coverage_root=index == 0,
                 q1_read_bound=getattr(pending, 'q1_final_prefix_limit', 0),
+                proposal_state=(None if verified.proposal_probabilities is None else
+                    verified.proposal_probabilities[node]),
             ))
         if bulk_states:
             from .q1_materialize import scatter_states
@@ -3506,7 +3575,8 @@ class LosslessLoopSpecExecutor:
         self, block_lane: PipelineLane, continuation: PipelineLane,
         following: Sequence[PipelineLane],
     ) -> None:
-        if getattr(self, 'ordinary_causal_wide', False):
+        if (getattr(self, 'ordinary_causal_wide', False)
+                and getattr(self, 'ordinary_causal_block_pipeline_enabled', True)):
             # Activate only after a real block continuation was selected.
             self.ordinary_causal_active = True
         if (block_lane.raven_continuous_window_next_index == continuation.index
@@ -6791,6 +6861,7 @@ class LosslessLoopSpecExecutor:
             self._ordinary_profiler = None
             self._ordinary_profile_dir = ''
         result = dict(self.metrics)
+        result['q1_tree_stochastic'] = int(getattr(self, '_stochastic_q1_tree', False))
         if getattr(self, '_tree_cost_admission', None) is not None:
             result.update(self._tree_cost_admission.metrics())
         graph = getattr(getattr(self.request, 'runner', None), 'decode_cuda_graph_runner', None)
@@ -6812,6 +6883,8 @@ class LosslessLoopSpecExecutor:
         if native is not None:
             result.update(native.metrics())
         result.update(ordinary_causal_enabled=int(getattr(self, 'ordinary_causal_active', False)),
+            ordinary_causal_block_pipeline_enabled=int(getattr(self, 'ordinary_causal_block_pipeline_enabled', True)),
+            ordinary_causal_wide_arenas=int(getattr(self, 'ordinary_causal_wide', False)),
             ordinary_causal_ouro=int(getattr(self, 'ouro_causal_wide', False)),
             **{name: getattr(self, name, 0) for name in (
                 'ordinary_causal_births', 'ordinary_causal_same_stage_rows',
@@ -6864,6 +6937,20 @@ class LosslessLoopSpecExecutor:
             getattr(self, 'q1_tree_target_rows', 0), getattr(self, 'q1_tree_gpu_model_seconds', 0.),
             getattr(self, '_q1_tree_coverage', {})))
         if getattr(self, 'tree_memory', None) is not None:
+            from .q1_update_timing import UPDATE_TIMINGS
+            for timing in UPDATE_TIMINGS:
+                result['q1_tree_coverage_update_mode_' + timing] = int(
+                    self.tree_memory.q1_update_timing == timing)
+            result['q1_tree_coverage_update_timing_enabled'] = int(
+                self.tree_memory.update_timing_ledger is not None)
+            if self.tree_memory.update_timing_ledger is not None:
+                result.update(self.tree_memory.update_timing_ledger.metrics())
+            result['q1_tree_coverage_ngram_history_enabled'] = int(self.tree_memory.history_enabled)
+            result['q1_tree_coverage_history_seed_patterns'] = self.tree_memory.history_seed_patterns
+            result['q1_tree_coverage_history_commit_patterns'] = self.tree_memory.history_commit_patterns
+            result['q1_tree_coverage_history_retrieval_calls'] = self.tree_memory.history_retrieval_calls
+            result['q1_tree_coverage_history_disabled_root_fallbacks'] = self.tree_memory.history_disabled_root_fallbacks
+            result['q1_tree_coverage_history_verified_contexts'] = len(self.tree_memory.verified_contexts)
             result['q1_tree_coverage_suffix_backoff_hits'] = self.tree_memory.suffix_backoff_hits
             result['q1_tree_coverage_suffix_backoff_conflicts'] = self.tree_memory.suffix_backoff_conflicts
             result['q1_tree_coverage_suffix_local_hits'] = self.tree_memory.suffix_local_hits

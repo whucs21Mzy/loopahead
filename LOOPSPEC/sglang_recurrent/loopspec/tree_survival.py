@@ -8,10 +8,14 @@ from dataclasses import dataclass
 from .tree_structure import TreeStructureAccounting
 
 
-def ancestor_evidence(root, lanes, second_stage, *, committed_length=None):
+def ancestor_evidence(root, lanes, second_stage, *, committed_length=None,
+                      proposal_stage=None):
     """Inspect only already-read greedy q2 results on exact logical edges.
 
     A missing ancestor is unknown (often already committed), not rejected.
+    In stochastic mode, supplying proposal_stage ranks by the actual sampled
+    q1 proposal: q2 is a residual alternative, not corroboration. This is only
+    work ordering; the final p/q rejection policy remains authoritative.
     second_token is absent when greedy q2 agrees with first_token. stage is
     the NEXT iteration, so an endpoint is known only after stage > endpoint.
     """
@@ -50,8 +54,10 @@ def ancestor_evidence(root, lanes, second_stage, *, committed_length=None):
                     result['committed_edges'] = committed_edges
                 return result
             raise RuntimeError("tree admission ancestry/context mismatch")
-        if second_stage is not None and parent.stage > second_stage and parent.first_token is not None:
-            prediction = parent.second_token if parent.second_token is not None else parent.first_token
+        endpoint = second_stage if proposal_stage is None else proposal_stage
+        if endpoint is not None and parent.stage > endpoint and parent.first_token is not None:
+            prediction = (parent.second_token if proposal_stage is None
+                          and parent.second_token is not None else parent.first_token)
             agreeing += child.token == prediction
             conflicting += child.token != prediction
         else:
@@ -64,7 +70,8 @@ def ancestor_evidence(root, lanes, second_stage, *, committed_length=None):
 
 
 def root_candidate_score(lane, lanes, *, second_stage, proposal_stage,
-                         final_stage, committed_length, committed_context, policy):
+                         final_stage, committed_length, committed_context, policy,
+                         stochastic_proposals=False):
     """Rank real uncomputed roots after final pruning, without inventing state.
 
     Root origin is NOT the tree verifier depth: every candidate still gets q1
@@ -88,7 +95,8 @@ def root_candidate_score(lane, lanes, *, second_stage, proposal_stage,
     if lane.origin_stage not in (proposal_stage, second_stage, final_stage):
         return None
     evidence = ancestor_evidence(lane, lanes, second_stage,
-                                 committed_length=committed_length)
+                                 committed_length=committed_length,
+                                 proposal_stage=proposal_stage if stochastic_proposals else None)
     if evidence.get('pending_block_edges'):
         return None
     score = (lane.index != committed_length, evidence['conflicting'],

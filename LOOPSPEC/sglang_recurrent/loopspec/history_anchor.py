@@ -12,6 +12,8 @@ class AnchoredQ1HistoryMemory(EchoQ1TwoTierMemory):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._history_prefixes = OrderedDict()
+        if not self.history_enabled:
+            return
         for span in sorted({self.ngram, self.history_span}):
             for start in range(len(self.committed_tokens) - span + 1):
                 self._remember(self.committed_tokens[start:start + span])
@@ -28,12 +30,15 @@ class AnchoredQ1HistoryMemory(EchoQ1TwoTierMemory):
 
     def commit(self, context, q1_topk, next_token, *, cycle=None):
         super().commit(context, q1_topk, next_token, cycle=cycle)
-        if self.online_updates:
+        if self.online_updates and self.history_enabled:
             for span in sorted({self.ngram, self.history_span}):
                 if len(self.committed_tokens) >= span:
                     self._remember(self.committed_tokens[-span:])
 
     def retrieve_history(self, context, budget, is_chain, *, rebuild_links=False, tail_match=False):
+        if not self.history_enabled:
+            return super().retrieve_history(context, budget, is_chain,
+                rebuild_links=rebuild_links, tail_match=tail_match)
         scanned = 0
         for length in range(min(len(context), self.history_span - 1), 1, -1):
             prefix = tuple(context[-length:])

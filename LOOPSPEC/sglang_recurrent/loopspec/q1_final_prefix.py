@@ -14,7 +14,7 @@ def configure_raven_final_prefix_defaults(config, args, stages):
     """Default only the supported ordinary Raven fusion path to committed.
 
     Native LoopSpec/Ouro and unbound private consumers keep their old defaults.
-    An explicit off (or prompt) always wins; request-time greedy/identity
+    An explicit off (or prompt) always wins; request-time proposal/identity
     proofs are still mandatory even when the server default is enabled.
     """
     if (getattr(config, 'model_type', None) != 'huginn_raven'
@@ -39,16 +39,16 @@ def configure_raven_final_prefix_defaults(config, args, stages):
 def validate_prefix_runtime(*, sampling=False, tree=False, parallel_tree=False,
                             block=False, two_cycle=False, patch=False,
                             coalesced=False, bonus=False, native_tail=False,
-                            private=False):
+                            private=False, stochastic_tree=False):
     """Reject paths without per-call, full-context q1 read-bound staging.
 
     Keeping unsupported paths explicit is safer than replaying an ordinary
     post graph with a previous batch's bounds. This experiment does not yet
     adapt private block/bonus/two-cycle post consumers.
     """
-    if (sampling or block or two_cycle or patch or coalesced or bonus
+    if (sampling and not stochastic_tree or block or two_cycle or patch or coalesced or bonus
             or native_tail or private or tree and not parallel_tree):
-        raise ValueError('q1 FINAL-prefix experiment requires an unpatched ordinary greedy '
+        raise ValueError('q1 FINAL-prefix experiment requires an unpatched ordinary supported '
                          'wavefront and parallel Raven trees (no private block/bonus/two-cycle paths)')
 
 

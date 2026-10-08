@@ -34,7 +34,7 @@ from sglang.srt.model_executor.model_runner import ModelRunner
 
 from .pipeline import PipelineLane, VerifiedQ1Block
 from .echo_tree import AcceptedTreePath, EchoQ1Tree
-from .echo_tree_gpu import greedy_path_metadata, select_greedy_path_gpu
+from .echo_tree_gpu import greedy_path_metadata, select_greedy_path_gpu, select_prediction_path_gpu
 from .graph_ops import allocate_decode_slots
 from .ordinary_causal import causal_cursor_views
 from .q1_diagnostics import q1_block_diagnostics_enabled
@@ -125,6 +125,7 @@ class Q1TreeVerification:
     state_slots: tuple[int, ...] | None = None
     role_kv_slots: tuple[tuple[tuple[str, int, int], ...], ...] = ()
     future_topk: tuple[tuple[int, ...], ...] = ()
+    proposal_probabilities: Tensor | None = None  # Real nodes, not padded rows.
 
 
 @dataclass
@@ -356,6 +357,7 @@ class PendingQ1TreeVerification:
     future_root_lane: PipelineLane | None = None
     bonus_reservations: tuple = ()
     prepared_verification: Q1TreeVerification | None = None
+    proposal_probabilities: Tensor | None = None
     bonus_pending: "PendingQ1TreeVerification | None" = None
     bonus_prepared: bool = False
     bonus_candidate_rejected: bool = False
@@ -855,8 +857,23 @@ class RecurrentRequest:
         tree_stream = self.runner.decode_cuda_graph_runner.q1_tree_stream
         tree_stream.wait_event(pending.model_done)
         with torch.cuda.stream(tree_stream):
-            compact_gpu = select_greedy_path_gpu(
-                pending.q1_logits,
+            sampling = getattr(self, 'q1_tree_sampling', None)
+            if sampling is None:
+                predictions = pending.q1_logits[:pending.tree.node_count].argmax(-1).to(torch.int32)
+            else:
+                from .sampling.distributions import filtered_probabilities
+                from .sampling.tree import validate_sampling_tree
+                validate_sampling_tree(pending.tree)
+                # Private allocation: ordinary endpoint sampler scratch and
+                # graph output buffers may be reused concurrently. Draw only
+                # real nodes, using disjoint request RNG draws; a selected
+                # path does not resample any already-computed input.
+                pending.proposal_probabilities = filtered_probabilities(
+                    pending.q1_logits[:pending.tree.node_count], **sampling)
+                predictions = torch.multinomial(pending.proposal_probabilities, 1,
+                    generator=getattr(self, 'q1_tree_generator', None)).flatten().to(torch.int32)
+            compact_gpu = select_prediction_path_gpu(
+                predictions,
                 pending.tree_tokens,
                 pending.paths_gpu,
                 pending.lengths_gpu,
@@ -1743,6 +1760,7 @@ class RecurrentRequest:
                 injected=pending.reference_injected,
                 role_kv_slots=role_kv_slots,
                 future_topk=() if getattr(pending, 'sibling_readback_only', False) else future_topk,
+                proposal_probabilities=pending.proposal_probabilities,
             )
         if pending.reference_mode:
             root_branch = pending.reference_root_branch
@@ -1818,6 +1836,7 @@ class RecurrentRequest:
                 state_slots=tuple(selected_states),
                 role_kv_slots=tuple(selected_role_slots),
                 future_topk=future_topk,
+                proposal_probabilities=pending.proposal_probabilities,
             )
 
         state_reuse = getattr(self, 'q1_state_reuse', None)
@@ -1843,7 +1862,8 @@ class RecurrentRequest:
         # logical timeline advances only by its own input token. Descendant
         # cursors may borrow longer prefixes after the caller creates them.
         cursor.seq_len = prefix + 1
-        return Q1TreeVerification(path, hidden, topk, tuple(selected_slots), future_topk=future_topk)
+        return Q1TreeVerification(path, hidden, topk, tuple(selected_slots), future_topk=future_topk,
+            proposal_probabilities=pending.proposal_probabilities)
 
     @torch.inference_mode()
     def reserve_q1_bonus_roles(self, width=1):

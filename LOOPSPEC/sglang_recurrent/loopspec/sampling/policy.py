@@ -28,10 +28,16 @@ class SamplingDecisionPolicy:
         sampler,
         *,
         generator=None,
+        q1_topk_width=0,
     ):
         if torch.device(device).type != "cuda":
             raise RuntimeError("LoopSpec sampling requires CUDA")
-        self.readback = DecisionReadback(max_rows, device)
+        if not 0 <= q1_topk_width <= 4:
+            raise ValueError('q1 top-k width must be in [0,4]')
+        self.q1_topk_width = q1_topk_width
+        self.target_topk_width = 0
+        self.topk_offset = 5
+        self.readback = DecisionReadback(max_rows, device, max_columns=5 + q1_topk_width)
         self.options = options
         self.sampler = sampler
         self.generator = generator
@@ -244,9 +250,16 @@ class SamplingDecisionPolicy:
         verification_distributions, direct, verification = (
             self._sample_finals(entries)
         )
-        staged = self.readback.stage(
-            self._pack(entries, q2_actions, drafts, direct, verification)
-        )
+        packed = self._pack(entries, q2_actions, drafts, direct, verification)
+        if self.q1_topk_width:
+            width = min(self.q1_topk_width, logits.shape[-1])
+            topk = torch.full((logits.shape[0], width), -1,
+                device=logits.device, dtype=torch.int64)
+            if q1_rows:
+                topk[staged_q1_rows] = logits.index_select(0, staged_q1_rows).topk(
+                    width, dim=-1).indices
+            packed = torch.cat((packed, topk), dim=1)
+        staged = self.readback.stage(packed)
         return SamplingDecisionBatch(
             staged,
             proposal_states=proposal_states,
@@ -288,7 +301,7 @@ class SamplingDecisionPolicy:
 
     def resolve(self, lane, endpoint_kind, decision, proposal_state, schedule):
         prediction, proposed, accepted_code, first_rejected, second_rejected = (
-            decision
+            decision[:5]
         )
         proposed = bool(proposed)
         if accepted_code == 1:

@@ -26,6 +26,7 @@ def executor(mode='available', *, delay=0, **memory_args):
         computed_logits_mode=mode, **memory_args)
     ex.request = NS(prefill_len=2)
     ex.metrics = {'pipeline_cycles': 4}
+    ex.decisions = NS(topk_offset=1)
     ex.echo_q1_tree_overlay_delay_cycles = delay
     ex.ordinary_q1_topk_rows = 0
     ex.record_tree_cache_use = lambda lane: None

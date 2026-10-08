@@ -79,6 +79,7 @@ def test_main_path_is_returned_without_finishing_bonus():
               node_sources=('history', 'history'))
     verified = NS(path=path, topk=((11,), (12,)), hidden=torch.ones(2, 3),
                   injected=torch.ones(2, 3), slots=(8, 9), state_slots=None,
+                  proposal_probabilities=None,
                   role_kv_slots=((('core', 0, 8),), (('core', 0, 9),)))
     pending = NS(prepared_verification=verified, bonus_pending=bonus,
                  future_root_lane=owner, graph_width=2, requested_budget=2)
@@ -105,6 +106,7 @@ def test_main_path_is_returned_without_finishing_bonus():
         setattr(executor, name, 0)
     result = executor.finish_prefetch_q1_tree((tree, pending))
     assert tuple(node.token for node in result) == (10, 11)
+    assert all(node.proposal_state is None for node in result)
     assert executor._deferred_q1_bonus.pending is bonus
     assert executor._deferred_q1_bonus.context == (1, 10, 11, 12)
     assert executor._deferred_q1_bonus.index == 5
