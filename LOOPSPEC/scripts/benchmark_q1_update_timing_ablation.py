@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 from datetime import datetime, timezone
+from functools import partial
 import json
 import os
 from pathlib import Path
@@ -34,7 +35,9 @@ _block_audit = shared.audit_records
 PREFIX = 'q1_tree_coverage_update_timing_'
 
 
-def ablation_arms(fusion):
+def ablation_arms(fusion, *, ledger=True):
+    if not isinstance(ledger, bool):
+        raise ValueError('Timing ledger must be explicitly ON or OFF')
     if (fusion['arm'] != 'fusion' or fusion['mode'] != 'online8'
             or fusion.get('temperature', 0) != 0 or fusion['updates'] != 'q1'
             or any(fusion.get(key) for key in (
@@ -50,7 +53,7 @@ def ablation_arms(fusion):
     for name, timing in zip(ARMS, TIMINGS, strict=True):
         spec = json.loads(json.dumps(fusion))
         spec.update(name=name, temperature=0.0)
-        spec['env'].update({FLAG: timing, LEDGER_FLAG: '1', BLOCK_FLAG: '1', HISTORY_FLAG: '1'})
+        spec['env'].update({FLAG: timing, LEDGER_FLAG: str(int(ledger)), BLOCK_FLAG: '1', HISTORY_FLAG: '1'})
         result.append(spec)
     assert_only_timing_diff(result)
     return result
@@ -65,17 +68,19 @@ def assert_only_timing_diff(arms):
         spec.pop('name')
         if spec['env'].pop(FLAG, None) != timing:
             raise ValueError('Unexpected q1 logit publication timing')
-        if any(spec['env'].get(key) != '1' for key in (BLOCK_FLAG, HISTORY_FLAG, LEDGER_FLAG)):
-            raise ValueError('History, block pipeline and timing ledger must remain ON')
+        if any(spec['env'].get(key) != '1' for key in (BLOCK_FLAG, HISTORY_FLAG)):
+            raise ValueError('History and block pipeline must remain ON')
+        if spec['env'].get(LEDGER_FLAG) not in ('0', '1'):
+            raise ValueError('Timing ledger must be explicitly ON or OFF')
         comparable.append(spec)
     if any(value != comparable[0] for value in comparable[1:]):
         raise ValueError('Only q1 logit update timing/content eligibility may differ')
 
 
-def audit_records(records, *, enabled=None, cap, timing=None):
+def audit_records(records, *, enabled=None, cap, timing=None, ledger=None):
     """Check all early channels, not just the configured overlay flag."""
     audit = _block_audit(records, enabled=True, cap=cap)
-    declared = set()
+    declared, ledgers = set(), set()
     for record in records:
         metrics = record['metrics']
         modes = {mode: metrics.get('q1_tree_coverage_update_mode_' + mode) for mode in TIMINGS}
@@ -85,8 +90,14 @@ def audit_records(records, *, enabled=None, cap, timing=None):
         declared.add(actual)
         if timing is not None and actual != timing:
             raise ValueError('Actual q1 update mode does not match the requested arm')
+        actual_ledger = metrics.get('q1_tree_coverage_update_timing_enabled')
+        if actual_ledger not in (0, 1):
+            raise ValueError('Missing or invalid actual timing ledger mode')
+        if ledger is not None and actual_ledger != int(ledger):
+            raise ValueError('Actual timing ledger does not match the requested arm')
+        ledgers.add(actual_ledger)
         for key, value in (('q1_tree_coverage_ngram_history_enabled', 1),
-                           ('q1_tree_coverage_update_timing_enabled', 1),
+                           ('q1_tree_coverage_update_timing_enabled', actual_ledger),
                            ('q1_tree_memory_online', 1),
                            ('q1_tree_topk_online', int(actual != 'history_only')),
                            ('q1_tree_branch_logit_overlay', int(actual == 'early')),
@@ -113,8 +124,11 @@ def audit_records(records, *, enabled=None, cap, timing=None):
                 raise ValueError('History-only arm promoted/consumed q1 logits')
     if len(declared) != 1:
         raise ValueError('One arm mixed different update policies')
+    if len(ledgers) != 1:
+        raise ValueError('One arm mixed different timing ledger modes')
     actual = next(iter(declared))
-    audit.update(update_timing=actual, all_early_channels_checked=True,
+    audit.update(update_timing=actual, timing_ledger_enabled=bool(next(iter(ledgers))),
+        all_early_channels_checked=True,
         final_q1_rows=sum(r['metrics'].get(PREFIX + 'final_inputs_with_q1_row', 0) for r in records),
         promoted_final_rows=sum(r['metrics'].get(PREFIX + 'promoted_final_rows', 0) for r in records))
     if actual != 'history_only' and audit['final_q1_rows'] and not audit['promoted_final_rows']:
@@ -130,10 +144,13 @@ def report_group(path, job, gpu, results, *, config, cap):
     from benchmark_chat_exploration import write_json
     from benchmark_eight_model_tasks import totals
     from run_raven_parity_short import first_difference
+    assert_only_timing_diff(config['arms'])
     sums, indexed = {}, {}
     for name, timing in zip(ARMS, TIMINGS, strict=True):
         records = results[name]
-        audit = audit_records(records, cap=cap, timing=timing)
+        spec = next(a for a in config['arms'] if a['name'] == name)
+        ledger = spec['env'][LEDGER_FLAG] == '1'
+        audit = audit_records(records, cap=cap, timing=timing, ledger=ledger)
         indexed[name] = {r['prompt_id']: r for r in records}
         if len(indexed[name]) != job['requests']:
             raise ValueError('Incomplete request identities in update timing arm')
@@ -187,27 +204,31 @@ def report_group(path, job, gpu, results, *, config, cap):
             'q1 top-k rank1 can differ from native q1 argmax under ties. '
             'Lookup events, distinct final inputs, and final nonroot tree inputs are separate counts. '
             'Measured lead is first actual proposal-memory use to final authorization, not publication age. '
-            'All three arms enable the timing ledger; its measured host fraction is reported, '
-            'without subtracting diagnostic time from measured throughput. '
-            'No exactness or accuracy proof inferred from throughput alone.')
+            + ('All three arms enable the timing ledger; its measured host fraction is reported, '
+               'without subtracting diagnostic time from measured throughput. ' if ledger else
+               'Timing ledger is OFF in all three arms; evidence receipts and lead are not collected. '
+               'Missing receipt counts do not establish absence of early evidence use. ')
+            + 'No exactness or accuracy proof inferred from throughput alone.',
+        timing_ledger_enabled=ledger)
     write_json(path / 'comparison.json', pair)
     return pair
 
 
-def install_hooks():
+def install_hooks(*, ledger=True):
     shared.FLAG, shared.ARMS, shared.GPUS = FLAG, ARMS, GPUS
-    shared.ablation_arms = ablation_arms
+    shared.ablation_arms = partial(ablation_arms, ledger=ledger)
     shared.assert_only_schedule_diff = assert_only_timing_diff
     shared.audit_records = audit_records
     shared.report_pair = report_group
 
 
-def prepare(root, report=REPORT):
+def prepare(root, report=REPORT, *, ledger=True):
     from benchmark_chat_exploration import write_json
-    install_hooks()
+    install_hooks(ledger=ledger)
     shared.prepare(root, report)
     plan = shared.read(root / 'plan.json')
     plan.update(ablation='q1_logit_content_and_publication_timing', rotate_arm_order=True,
+        timing_ledger_enabled=ledger,
         allow_zero_tree_preflight=[ARMS[0], ARMS[1]],
         after_experiment=None, block_pipeline_always_on=True, ngram_history_always_on=True,
         contrasts={'q1_logit_content': 'committed_q1 vs history_only',
@@ -224,8 +245,9 @@ def prepare(root, report=REPORT):
         arm_order='Rotated and alternately reversed three-arm order on the same GPU per matched group',
         interpretation='A positive content contrast need not imply a positive timing contrast. '
             'Report null/negative results too; do not select prompts or drop divergent outputs. '
-            'All three arms enable the ledger and report its host cost; if material, repeat '
-            'speed-only measurements with the ledger OFF instead of correcting timings algebraically.')
+            'Use the same ledger setting in all arms. With the ledger ON report its host cost. '
+            'With it OFF do not interpret absent receipts as zero early use. '
+            'Repeat speed-only measurements instead of correcting timings algebraically.')
     write_json(root / 'plan.json', plan)
     for path in root.glob('*/*/manifest.json'):
         manifest = shared.read(path)
@@ -260,14 +282,18 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--root', type=Path, required=True)
     parser.add_argument('--report', type=Path, default=REPORT)
+    parser.add_argument('--timing-ledger', choices=('on', 'off'), default='on',
+        help='Preparation only: identical in all arms. OFF is for speed-only confirmation')
     action = parser.add_mutually_exclusive_group(required=True)
     action.add_argument('--prepare', action='store_true')
     action.add_argument('--launch', action='store_true')
     action.add_argument('--worker', action='store_true')
     args = parser.parse_args()
+    if not args.prepare and args.timing_ledger != 'on':
+        parser.error('--timing-ledger is preparation-only. Launch/worker uses the frozen plan')
     root = args.root.resolve()
     if args.prepare:
-        prepare(root, args.report.resolve())
+        prepare(root, args.report.resolve(), ledger=args.timing_ledger == 'on')
     elif args.launch:
         launch(root)
     else:

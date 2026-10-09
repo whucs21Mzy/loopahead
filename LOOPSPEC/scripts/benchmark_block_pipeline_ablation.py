@@ -27,6 +27,8 @@ import traceback
 
 REPO = Path(__file__).resolve().parents[1]
 FLAG = 'LOOPSPEC_Q1_TREE_BLOCK_PIPELINE'
+HISTORY_FLAG = 'LOOPSPEC_Q1_TREE_NGRAM_HISTORY'
+TIMING_FLAG = 'LOOPSPEC_Q1_TREE_LOGIT_UPDATE_TIMING'
 ARMS = ('block_pipeline_on', 'block_pipeline_off')
 GPUS = (7, 8)
 BENCHMARKS = ('humaneval-plus', 'mbpp-plus', 'math500', 'bbh', 'gsm8k-cot')
@@ -40,13 +42,13 @@ def read(path):
 def ablation_arms(fusion):
     if (fusion['arm'] != 'fusion' or fusion['mode'] != 'online8'
             or fusion.get('temperature', 0) != 0 or fusion['updates'] != 'q1'
-            or fusion.get('forced') or fusion.get('q1_only')):
+            or any(fusion.get(key) for key in ('forced', 'q1_only', 'history_only', 'committed_only'))):
         raise ValueError('Expected the greedy full-target q1-update fusion profile')
     result = []
     for name, value in zip(ARMS, ('1', '0'), strict=True):
         spec = json.loads(json.dumps(fusion))
         spec.update(name=name, temperature=0.0)
-        spec['env'][FLAG] = value
+        spec['env'].update({FLAG: value, HISTORY_FLAG: '1', TIMING_FLAG: 'early'})
         result.append(spec)
     assert_only_schedule_diff(result)
     return result
@@ -61,6 +63,8 @@ def assert_only_schedule_diff(arms):
         arm.pop('name')
         if arm['env'].pop(FLAG) != value:
             raise ValueError('Unexpected runtime block switch')
+        if arm['env'].get(HISTORY_FLAG, '1') != '1' or arm['env'].get(TIMING_FLAG, 'early') != 'early':
+            raise ValueError('Historical n-grams and early q1 updates must remain ON')
         comparable.append(arm)
     if comparable[0] != comparable[1]:
         raise ValueError('Only runtime block scheduling may differ between arms')

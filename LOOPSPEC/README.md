@@ -19,6 +19,11 @@ For this ECHO–LoopSpec fork, use the private repository and follow
 the pinned environment, separate model downloads, GPU selection, long-output
 screening and full output-ID/ownership audits; do not copy an existing `.venv`.
 
+For matched T0 component studies, see [aligned n-gram, q1-logit and block
+ablations](docs/aligned_ablations.md). It includes server-local configuration
+export, a common full-fusion control, normal-EOS metrics and separate
+speed-only versus diagnostic runs.
+
 Requires **Linux x86-64, Python 3.11, `uv`, and an NVIDIA GPU** with a compatible CUDA environment. Dependencies are pinned in [pyproject.toml](pyproject.toml) and `uv.lock`.
 
 ```bash

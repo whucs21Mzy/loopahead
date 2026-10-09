@@ -22,6 +22,7 @@ import benchmark_block_pipeline_ablation as paired
 REPO = Path(__file__).resolve().parents[1]
 FLAG = 'LOOPSPEC_Q1_TREE_NGRAM_HISTORY'
 BLOCK_FLAG = 'LOOPSPEC_Q1_TREE_BLOCK_PIPELINE'
+TIMING_FLAG = 'LOOPSPEC_Q1_TREE_LOGIT_UPDATE_TIMING'
 ARMS = ('ngram_history_on', 'ngram_history_off')
 GPUS = (7, 8, 9)
 REPORT = paired.REPORT
@@ -47,7 +48,7 @@ def ablation_arms(fusion):
     for name, value in zip(ARMS, ('1', '0'), strict=True):
         spec = json.loads(json.dumps(fusion))
         spec.update(name=name, temperature=0.0)
-        spec['env'].update({FLAG: value, BLOCK_FLAG: '1'})
+        spec['env'].update({FLAG: value, BLOCK_FLAG: '1', TIMING_FLAG: 'early'})
         arms.append(spec)
     assert_only_history_diff(arms)
     return arms
@@ -64,6 +65,8 @@ def assert_only_history_diff(arms):
             raise ValueError('Unexpected historical n-gram switch')
         if spec['env'].get(BLOCK_FLAG) != '1':
             raise ValueError('Block pipeline must remain ON in both arms')
+        if spec['env'].get(TIMING_FLAG, 'early') != 'early':
+            raise ValueError('Early q1 updates must remain ON in both arms')
         comparable.append(spec)
     if comparable[0] != comparable[1]:
         raise ValueError('Only historical n-gram memory may differ between arms')

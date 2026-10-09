@@ -35,6 +35,16 @@ def test_block_off_is_not_a_valid_ngram_control():
         ngram.assert_only_history_diff(arms)
 
 
+def test_ngram_controls_explicitly_restore_early_q1_updates():
+    spec = fusion()
+    spec['env'][ngram.TIMING_FLAG] = 'committed'
+    arms = ngram.ablation_arms(spec)
+    assert all(a['env'][ngram.TIMING_FLAG] == 'early' for a in arms)
+    arms[0]['env'][ngram.TIMING_FLAG] = 'history_only'
+    with pytest.raises(ValueError, match='Early q1 updates must remain ON'):
+        ngram.assert_only_history_diff(arms)
+
+
 @pytest.mark.parametrize('change', [dict(q1_only=True), dict(history_only=True),
     dict(committed_only=True), dict(temperature=1), dict(updates='history')])
 def test_ngram_ablation_keeps_full_target_and_early_local_updates(change):

@@ -134,3 +134,49 @@ def test_rotation_changes_first_arm_without_changing_any_settings():
         for task in paired.BENCHMARKS[:3]]
     assert {order[0]['name'] for order in orders}==set(timing.ARMS)
     assert all(sorted(a['name'] for a in order)==sorted(timing.ARMS) for order in orders)
+
+
+def test_speed_only_arms_disable_only_the_common_timing_ledger():
+    diagnostic = timing.ablation_arms(fusion())
+    speed = timing.ablation_arms(fusion(), ledger=False)
+    timing.assert_only_timing_diff(speed)
+    for before, after in zip(diagnostic, speed, strict=True):
+        assert after['env'][timing.LEDGER_FLAG] == '0'
+        after['env'][timing.LEDGER_FLAG] = '1'
+        assert before == after
+
+
+def test_different_ledger_settings_cannot_be_mixed_in_one_contrast():
+    arms = timing.ablation_arms(fusion(), ledger=False)
+    arms[1]['env'][timing.LEDGER_FLAG] = '1'
+    with pytest.raises(ValueError, match='Only q1 logit update timing'):
+        timing.assert_only_timing_diff(arms)
+
+
+@pytest.mark.parametrize('value', ['0', 0, None])
+def test_ledger_option_requires_a_boolean(value):
+    with pytest.raises(ValueError, match='explicitly ON or OFF'):
+        timing.ablation_arms(fusion(), ledger=value)
+
+
+def test_speed_only_audit_checks_actual_ledger_and_still_rejects_early_leaks():
+    row = record('committed')
+    row['metrics']['q1_tree_coverage_update_timing_enabled'] = 0
+    assert not timing.audit_records([row], cap=128, ledger=False)['timing_ledger_enabled']
+    with pytest.raises(ValueError, match='ledger does not match'):
+        timing.audit_records([row], cap=128, ledger=True)
+    row['metrics']['q1_tree_coverage_computed_hits'] = 1
+    with pytest.raises(ValueError, match='bypassed'):
+        timing.audit_records([row], cap=128, ledger=False)
+
+
+def test_speed_only_report_labels_uncollected_receipts(tmp_path):
+    config = dict(S=4, arms=timing.ablation_arms(fusion(), ledger=False))
+    results = {name: [record(mode)] for name, mode in zip(timing.ARMS, timing.TIMINGS, strict=True)}
+    for rows in results.values():
+        rows[0]['metrics']['q1_tree_coverage_update_timing_enabled'] = 0
+    pair = timing.report_group(tmp_path, dict(model='Ouro-1.4B', requests=1),
+        0, results, config=config, cap=128)
+    assert pair['timing_ledger_enabled'] is False
+    assert 'receipts and lead are not collected' in pair['note']
+    assert pair['early_vs_committed_speedup'] == 1

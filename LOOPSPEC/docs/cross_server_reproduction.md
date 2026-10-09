@@ -4,6 +4,10 @@
 `ECHO/requirements.txt` 的独立 ECHO 环境。两者 Python、PyTorch 和 CUDA
 版本不同，请勿混装。GitHub 不包含模型、虚拟环境、GPU 编译缓存或原始结果。
 
+温度 0 的 n-gram、q1 logits 更新时机和块流水线对照见
+[对齐消融说明](aligned_ablations.md)。已有 A800 runner 可以直接导出完整
+对照配置，不必复用 guava 的结果目录或固定 GPU 编号。
+
 ## 1. 获取代码、重新建立环境
 
 在有权限访问私有仓库的新服务器上执行：

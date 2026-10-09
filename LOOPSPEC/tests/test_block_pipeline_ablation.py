@@ -87,6 +87,18 @@ def test_experiment_arms_do_not_change_tree_kernels_or_input_settings():
         assert_only_schedule_diff(arms)
 
 
+def test_block_controls_pin_history_and_early_q1_in_both_arms():
+    fusion = dict(name='fusion_best', arm='fusion', mode='online8', updates='q1',
+        env={'LOOPSPEC_Q1_TREE_NGRAM_HISTORY': '0',
+             'LOOPSPEC_Q1_TREE_LOGIT_UPDATE_TIMING': 'committed'})
+    arms = ablation_arms(fusion)
+    assert all(a['env']['LOOPSPEC_Q1_TREE_NGRAM_HISTORY'] == '1' for a in arms)
+    assert all(a['env']['LOOPSPEC_Q1_TREE_LOGIT_UPDATE_TIMING'] == 'early' for a in arms)
+    arms[1]['env']['LOOPSPEC_Q1_TREE_LOGIT_UPDATE_TIMING'] = 'committed'
+    with pytest.raises(ValueError, match='must remain ON'):
+        assert_only_schedule_diff(arms)
+
+
 def record(enabled):
     return dict(round=0, prompt_id=0, output_ids=[1,2], finish_reason={'type':'length'},
         metrics=dict(ordinary_causal_block_pipeline_enabled=int(enabled),
