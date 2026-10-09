@@ -65,8 +65,10 @@ def test_mixed_or_existing_results_are_rejected(stopped, target):
         resume.collect_jobs(root, plan)
 
 
-def test_worker_replays_all_arms_on_gpu5_and_does_not_touch_old_partial_files(stopped, monkeypatch):
+@pytest.mark.parametrize('gpu', [5, 9])
+def test_worker_replays_all_arms_on_assigned_gpu_and_keeps_old_partial_files(stopped, monkeypatch, gpu):
     root, plan, completed = stopped
+    phase = resume.PHASE if gpu == 5 else 'benchmark_resume_gpu9_test'
     (root / 'results').mkdir()
     receipt = root / 'resume'
     receipt.mkdir()
@@ -75,8 +77,8 @@ def test_worker_replays_all_arms_on_gpu5_and_does_not_touch_old_partial_files(st
     old = root / 'model/partial/gpu7_ouro/benchmark/history_only/requests.json'
     old.parent.mkdir(parents=True)
     old.write_text('["old partial output"]')
-    _, pending, interrupted, preserved = resume.collect_jobs(root, plan)
-    recovery = dict(gpus=[5], phase=resume.PHASE, root=str(root), strict_source_digest='strict',
+    _, pending, interrupted, preserved = resume.collect_jobs(root, plan, gpu=gpu, phase=phase)
+    recovery = dict(gpus=[gpu], phase=phase, root=str(root), strict_source_digest='strict',
         original_plan_sha256=resume.digest(root / 'plan.json'),
         original_summary_sha256=resume.digest(root / 'summary.json'),
         preflight_summary_sha256=resume.digest(root / 'preflight_summary.json'),
@@ -99,19 +101,62 @@ def test_worker_replays_all_arms_on_gpu5_and_does_not_touch_old_partial_files(st
             table_row=lambda p, arms: {k: p[k] for k in ('model', 'benchmark', 'gpu', 'complete')}))
     monkeypatch.setattr(resume, 'frozen_modules', lambda p: (
         shared, timing, SimpleNamespace(assert_frozen=lambda expected: None)))
-    monkeypatch.setattr(resume, 'require_dead', lambda pid: None)
+    monkeypatch.setattr(resume, 'require_dead', lambda pid, **kw: None)
     import run_q1_coverage_when_idle
     monkeypatch.setattr(run_q1_coverage_when_idle, 'assert_gpu_idle',
         lambda gpu, **kw: idle_checks.append((gpu, kw)))
-    resume.run(root, receipt)
+    resume.run(root, receipt, gpu=gpu, phase=phase)
     assert len(calls) == len(audits) == len(idle_checks) == 6
     assert [call[0] for call in calls] == ['partial'] * 3 + ['later'] * 3
-    assert all(call[1] == 5 and call[3:] == (resume.PHASE, 1, None, 1024) for call in calls)
-    assert all(check == (5, {'allowed_gpus': (5,)}) for check in idle_checks)
+    assert all(call[1] == gpu and call[3:] == (phase, 1, None, 1024) for call in calls)
+    assert all(check == (gpu, {'allowed_gpus': (gpu,)}) for check in idle_checks)
     assert [call[2] for call in calls[:3]] == list(reversed(resume.ARMS))
     assert old.read_text() == '["old partial output"]'
     assert resume.read(root / 'model/done/comparison.json') == completed
     assert resume.read(root / 'summary.json')[0] == completed
     status = resume.read(root / 'status.json')
     assert status['state'] == 'complete' and status['finished_pairs'] == 3
-    assert status['pending_pairs'] == 0 and status['assigned_gpus'] == [5]
+    assert status['pending_pairs'] == 0 and status['assigned_gpus'] == [gpu]
+
+
+@pytest.mark.parametrize('coordinator_alive', [False, True])
+def test_orphaned_running_group_requires_coordinator_identity_check(stopped, monkeypatch, coordinator_alive):
+    root, plan, _ = stopped
+    job = next(job for job in plan['jobs'] if job['benchmark'] == 'partial')
+    command = ['python', 'resume.py', '--root', str(root), '--worker']
+    resume.write(root / 'launcher.json', dict(pid=123, command=command))
+    resume.write(root / 'status.json', dict(state='running', pid=123, active_job=job))
+    resume.write(root / 'model/partial/state.json', dict(job, state='running'))
+    checks = []
+    def require_dead(pid, *, expected_command):
+        checks.append((pid, expected_command))
+        if coordinator_alive:
+            raise RuntimeError('Previous coordinator still exists')
+    monkeypatch.setattr(resume, 'require_dead', require_dead)
+    if coordinator_alive:
+        with pytest.raises(RuntimeError, match='still exists'):
+            resume.collect_jobs(root, plan, gpu=9, phase='gpu9_test')
+    else:
+        _, pending, interrupted, _ = resume.collect_jobs(root, plan, gpu=9, phase='gpu9_test')
+        assert [job['benchmark'] for job in pending] == ['partial', 'later']
+        assert interrupted == [job]
+        assert resume.read(root / 'model/partial/state.json')['state'] == 'running'
+    assert checks == [(123, command)]
+
+
+@pytest.mark.parametrize('actual', [[], ['python', 'unrelated.py'], ['python', 'resume.py']])
+def test_pid_reuse_is_not_confused_with_live_coordinator(monkeypatch, actual):
+    monkeypatch.setattr(Path, 'read_text', lambda path: '123 (process) S 2')
+    monkeypatch.setattr(Path, 'read_bytes', lambda path: b'\0'.join(arg.encode() for arg in actual))
+    expected = ['python', 'resume.py']
+    if actual == expected:
+        with pytest.raises(RuntimeError, match='still exists'):
+            resume.require_dead(123, expected_command=expected)
+    else:
+        resume.require_dead(123, expected_command=expected)
+
+
+@pytest.mark.parametrize('gpu,phase', [(6, 'test'), (True, 'test'), (5.0, 'test'), (9, '../old'), (9, '.')])
+def test_invalid_resume_assignment_is_rejected(gpu, phase):
+    with pytest.raises(ValueError):
+        resume.validate_assignment(gpu, phase)

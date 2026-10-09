@@ -5,6 +5,11 @@
 输入 token、EOS 和任务停止条件。正式吞吐必须来自实际正常停止的运行，
 不能把强制长输出的计时裁到第一个 EOS 后，当作重新运行的正常 EOS 测评。
 
+**2026-10-09 迁移状态：** guava 不再发射新任务。q1 已完成34/40组，
+剩余 TinyLlama/GSM8K 和 OLMo 五任务。固定输入、完整参数、数据与
+分析见 [q1 跨服务器交接](q1_update_handoff_20261009.md)。跨服务器应
+使用该文档的新入口，不使用下文绑定 guava 绝对路径的本地恢复命令。
+
 ## 五种配置
 
 | 配置 | 已提交 n-gram | q1 top-k 可用时机 | 块流水线 |
@@ -110,8 +115,25 @@ OLMo 的成本表绑定执行身份和设备。`--cost-profile` 仅重定位文�
 
 这些命令只准备队列。旧 report 引用的输入和 plan 也必须存在，
 单独复制一个 report 不够。默认 GPU 分配分别为 7/8、7/8/9、7/8/9，
-所以不应在 A800 上直接照抄 `--launch`。模型、输入与原始结果不随 Git 发布。
-已停止的实验不会因更新代码自动恢复。
+所以不应在 A800 上直接照抄 `--launch`。模型、完整输出和旧结果目录
+不随 Git 发布。2026-10-09 的独立迁移包例外收录剩余固定输入和轻量
+数值汇总。已停止的实验不会因更新代码自动恢复。
+
+原机恢复接口仅留作历史审计参考，当前不再用于 guava 发射任务。
+以下仅检查已停止队列，不启动 GPU 服务，且进程核对必须在宿主机执行：
+
+```sh
+.venv/bin/python scripts/resume_q1_update_timing_ablation.py \
+  --root results/eight_models_q1_update_timing_T0_20261008_v1 \
+  --gpu 9 --phase migration_audit_only \
+  --resume results/eight_models_q1_update_timing_T0_20261008_v1/migration_audit_only \
+  --check
+```
+
+续跑保留完整的已完成三组对照。中断的 model--task 组会在新目录
+将三个 arm 全部重测，不能拼接 5 卡与 9 卡的计时。若状态残留为
+`running`，必须先确认原调度进程已退出，并核对保存的启动命令以防
+PID 被其他进程复用。GPU 状态检查与正式运行均需在沙盒外执行。
 
 ## 速度测量与诊断分开
 

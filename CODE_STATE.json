@@ -21,7 +21,7 @@
   "manifest_scheme": "sha256(sorted(path + NUL + file_bytes + NUL))",
   "sync_parent_commit": "8d2da37d10b3a4738ac9fa7fe98d42ccd7c4efce",
   "sync_scope": "Source code, tests, scripts, configs, documentation; existing datasets preserved",
-  "latest_experimental_status": "Aligned T0 block/ngram/q1 update controls, common speed-only or diagnostic ledger policy, server-local arm export and CPU regression tests are synchronized. This publication does not launch or resume experiments and does not establish new GPU speedups. Existing Ouro output-ID drift means same-prompt throughput is not universal lossless speedup.",
+  "latest_experimental_status": "Q1 content/timing evidence is frozen at 34 completed matched groups, with six whole groups transferred for another server. Guava submits no new GPU tasks. A portable input/profile bundle and explicit target-host runner preserve negative timing contrasts and forbid source-host GPU execution. Existing Ouro output-ID drift remains documented. This publication launches no GPU experiments.",
   "previous_github_sync_20261008": {
     "updated_at": "2026-10-08T16:34:27+08:00",
     "parent_commit": "654f8a77d2a2b5b041b07da92c8655cf71c791bd",
@@ -78,7 +78,7 @@
       "raw_results_and_frozen_input_files": "Local only; intentionally excluded from publication"
     }
   },
-  "latest_github_sync": {
+  "previous_aligned_ablation_sync_20261009": {
     "updated_at": "2026-10-09T11:18:16+08:00",
     "parent_commit": "8341309fb783b95ab48854908b891abb893c5b22",
     "scope": "Aligned T0 n-gram, q1-logit publication and block-pipeline ablations, server-local arm export, q1 queue recovery helper, documentation and CPU regression tests",
@@ -109,6 +109,41 @@
       "diff_whitespace_check": "passed",
       "secret_and_artifact_file_scan": "passed",
       "gpu_tests_rerun_for_this_sync": false
+    }
+  },
+  "latest_github_sync": {
+    "updated_at": "2026-10-09T16:12:00+08:00",
+    "parent_commit": "5f192bef824d346c7290a65242a5a2feaf75f50c",
+    "scope": "Q1 partial numerical evidence, remaining whole-group inputs/profiles, content-versus-timing analysis, cross-server replay and recovery safety",
+    "guide": "LOOPSPEC/docs/q1_update_handoff_20261009.md",
+    "handoff": "LOOPSPEC/docs/data/q1_handoff_20261009/handoff.json",
+    "handoff_sha256": "af38079d21b7e1ad67280e6b24276580791b383648cc29db9a454c6e213a52fb",
+    "aggregate_and_pending_input_bytes": 10090776,
+    "completed_groups": 34,
+    "total_groups": 40,
+    "remaining_groups": 6,
+    "remaining_requests_all_three_arms": 2412,
+    "remaining_models_and_tasks": {
+      "Recurrent-TinyLlama-3T-train-recurrence-32": ["gsm8k-cot"],
+      "Recurrent-OLMo-2-0425-train-recurrence-32": ["humaneval-plus", "mbpp-plus", "math500", "bbh", "gsm8k-cot"]
+    },
+    "source_host": "guava",
+    "source_queue_observation": "Saved running status is stale. Host-side checks found coordinator PID 6641 absent and no matching q1 worker/server. No process was killed for this publication.",
+    "source_server_submit_new_jobs": false,
+    "serving_math_or_default_profiles_changed": false,
+    "models_environments_compiled_extensions_and_full_outputs_included": false,
+    "publication_exception_to_source_only_history": "Explicitly requested numerical experiment aggregates and six exact pending pretokenized benchmark inputs are included under docs/data, not raw output trees or model files",
+    "paper_partial_snapshot_updated": false,
+    "target_runner": "LOOPSPEC/scripts/q1_ablation_handoff.py",
+    "target_runner_default": "CPU-only dry run. GPU execution requires --run and is blocked on guava. Whole matched groups are recomputed, with no source-arm reuse.",
+    "olmo_cross_device_policy": "Explicit common cost OFF or a separately calibrated target-device profile. Never relabel a 3090 cost table as another GPU's measurements.",
+    "validation": {
+      "source_focused_cpu_tests_passed": 162,
+      "publication_clone_focused_cpu_tests_passed": 162,
+      "focused_cpu_tests_failed": 0,
+      "source_and_publication_handoff_checks_passed": true,
+      "dry_run_gpu_tasks_launched": false,
+      "gpu_benchmarks_launched_for_this_publication": false
     }
   },
   "cross_server_reproduction_guide": "LOOPSPEC/docs/cross_server_reproduction.md",

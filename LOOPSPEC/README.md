@@ -24,6 +24,11 @@ ablations](docs/aligned_ablations.md). It includes server-local configuration
 export, a common full-fusion control, normal-EOS metrics and separate
 speed-only versus diagnostic runs.
 
+The [2026-10-09 q1 ablation handoff](docs/q1_update_handoff_20261009.md)
+records 34 completed and 6 pending groups, exports exact remaining inputs and
+profiles, and provides explicit target-host replay. Source-host GPU execution
+is blocked. Existing measurements and negative timing contrasts are preserved.
+
 Requires **Linux x86-64, Python 3.11, `uv`, and an NVIDIA GPU** with a compatible CUDA environment. Dependencies are pinned in [pyproject.toml](pyproject.toml) and `uv.lock`.
 
 ```bash
