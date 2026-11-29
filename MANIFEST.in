@@ -1,0 +1,5 @@
+include CITATION.cff
+include scripts/benchmark_main.py
+recursive-include assets *.png
+recursive-include benchmarks *.md *.json *.gz
+recursive-include LICENSES *.txt

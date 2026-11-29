@@ -1,7 +1,0 @@
-# Install this on top of a CUDA-enabled PyTorch environment.  Ouro's bundled
-# modeling code currently targets this Transformers generation.
-transformers==4.55.4
-accelerate==1.10.1
-Cython==3.3.0
-safetensors>=0.6.2
-tokenizers>=0.21,<0.22

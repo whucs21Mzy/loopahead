@@ -1,0 +1,197 @@
+{
+  "seed": 1234,
+  "temperature": 0,
+  "max_new_tokens": 1024,
+  "context_length": 2048,
+  "warmups": 2,
+  "repeats": 3,
+  "tasks": [
+    "humaneval-plus",
+    "mbpp-plus",
+    "gsm8k",
+    "bbh",
+    "math500"
+  ],
+  "models": {
+    "ouro-1.4b": {
+      "model_id": "ByteDance/Ouro-1.4B",
+      "tasks": {
+        "humaneval-plus": {
+          "file": "inputs/ouro-1.4b/humaneval-plus.jsonl.gz",
+          "requests": 164,
+          "sha256": "c5273b59ca21e1798b05daa880d48888f41d4c97be970f8bed3f0e3fca8ef305"
+        },
+        "mbpp-plus": {
+          "file": "inputs/ouro-1.4b/mbpp-plus.jsonl.gz",
+          "requests": 128,
+          "sha256": "d2da7d2be715518ec88320f4a4b86e7431a9d4b03adaa3c98c99ac661a632e07"
+        },
+        "gsm8k": {
+          "file": "inputs/ouro-1.4b/gsm8k.jsonl.gz",
+          "requests": 128,
+          "sha256": "e79bbec8a1e54cb98bdb48f8ab90a5f2d8919f2798fb9bcebbd44fec705303b3"
+        },
+        "bbh": {
+          "file": "inputs/ouro-1.4b/bbh.jsonl.gz",
+          "requests": 128,
+          "sha256": "ce4861595d7853d13784b5d61db6711bf8b0bf395856a05a6573a57e6cd8a545"
+        },
+        "math500": {
+          "file": "inputs/ouro-1.4b/math500.jsonl.gz",
+          "requests": 128,
+          "sha256": "bce2defd4f35896a8a70f16b5ad13504508a1854c9ededb4e0112b984f4fd5b6"
+        }
+      }
+    },
+    "ouro-2.6b": {
+      "model_id": "ByteDance/Ouro-2.6B",
+      "tasks": {
+        "humaneval-plus": {
+          "file": "inputs/ouro-2.6b/humaneval-plus.jsonl.gz",
+          "requests": 164,
+          "sha256": "c5273b59ca21e1798b05daa880d48888f41d4c97be970f8bed3f0e3fca8ef305"
+        },
+        "mbpp-plus": {
+          "file": "inputs/ouro-2.6b/mbpp-plus.jsonl.gz",
+          "requests": 128,
+          "sha256": "d2da7d2be715518ec88320f4a4b86e7431a9d4b03adaa3c98c99ac661a632e07"
+        },
+        "gsm8k": {
+          "file": "inputs/ouro-2.6b/gsm8k.jsonl.gz",
+          "requests": 128,
+          "sha256": "e79bbec8a1e54cb98bdb48f8ab90a5f2d8919f2798fb9bcebbd44fec705303b3"
+        },
+        "bbh": {
+          "file": "inputs/ouro-2.6b/bbh.jsonl.gz",
+          "requests": 128,
+          "sha256": "ce4861595d7853d13784b5d61db6711bf8b0bf395856a05a6573a57e6cd8a545"
+        },
+        "math500": {
+          "file": "inputs/ouro-2.6b/math500.jsonl.gz",
+          "requests": 128,
+          "sha256": "bce2defd4f35896a8a70f16b5ad13504508a1854c9ededb4e0112b984f4fd5b6"
+        }
+      }
+    },
+    "huginn": {
+      "model_id": "tomg-group-umd/huginn-0125",
+      "tasks": {
+        "humaneval-plus": {
+          "file": "inputs/huginn/humaneval-plus.jsonl.gz",
+          "requests": 164,
+          "sha256": "64c03ece65df0e827a9f553bf422d573d5419310b5ea6f5180646de3a08db503"
+        },
+        "mbpp-plus": {
+          "file": "inputs/huginn/mbpp-plus.jsonl.gz",
+          "requests": 128,
+          "sha256": "11fcaa3bdb4ed471619541b11f43d571b58732601fab13d07e7be2ca924bce71"
+        },
+        "gsm8k": {
+          "file": "inputs/huginn/gsm8k.jsonl.gz",
+          "requests": 128,
+          "sha256": "55a48381b33f80b898956a2f6124e32862c2a9a5881565a5e6106559c6df8c6c"
+        },
+        "bbh": {
+          "file": "inputs/huginn/bbh.jsonl.gz",
+          "requests": 128,
+          "sha256": "07d7058edd4355e1e85c2f4a1c2cb734fd28e00a33621639c5c7a0c243288afb"
+        },
+        "math500": {
+          "file": "inputs/huginn/math500.jsonl.gz",
+          "requests": 128,
+          "sha256": "406ec5249c28470ef479103c56642f558c151eceb097c867aca4fe96eca096b1"
+        }
+      }
+    },
+    "raven-llama": {
+      "model_id": "smcleish/Recurrent-Llama-3.2-train-recurrence-32",
+      "tasks": {
+        "humaneval-plus": {
+          "file": "inputs/raven-llama/humaneval-plus.jsonl.gz",
+          "requests": 164,
+          "sha256": "9a56c0d319d314c856341826acb7ba2f88047fc51253f71ef48426dd4643c337"
+        },
+        "mbpp-plus": {
+          "file": "inputs/raven-llama/mbpp-plus.jsonl.gz",
+          "requests": 128,
+          "sha256": "8f87d5b27770123ca0506c95d4fed8eb235d18e9a9c32042d07a2f7707343c6b"
+        },
+        "gsm8k": {
+          "file": "inputs/raven-llama/gsm8k.jsonl.gz",
+          "requests": 128,
+          "sha256": "3bdd078fab4a58a926b988a5db1eb3b3d405d3210ec4db4bebb2e9eed71b7e65"
+        },
+        "bbh": {
+          "file": "inputs/raven-llama/bbh.jsonl.gz",
+          "requests": 128,
+          "sha256": "fae6ddd25a001987a792a9b0fc5f4f25fcddce7f4aeb4283dd69ef6dc19ffa4d"
+        },
+        "math500": {
+          "file": "inputs/raven-llama/math500.jsonl.gz",
+          "requests": 128,
+          "sha256": "2281ac98f9ffd186300ec83b57c9195f335cb289f69fd71ab08f09b6addcfaeb"
+        }
+      }
+    },
+    "tinyllama": {
+      "model_id": "smcleish/Recurrent-TinyLlama-3T-train-recurrence-32",
+      "tasks": {
+        "humaneval-plus": {
+          "file": "inputs/tinyllama/humaneval-plus.jsonl.gz",
+          "requests": 164,
+          "sha256": "6eb95a4a64369f9739a971d4536288ed93be724a6fd06a7bea3ef67735ddfcae"
+        },
+        "mbpp-plus": {
+          "file": "inputs/tinyllama/mbpp-plus.jsonl.gz",
+          "requests": 128,
+          "sha256": "248543fad524129a9763ce5501ee98d12a1cfe5759a3216729537057b62bf4c0"
+        },
+        "gsm8k": {
+          "file": "inputs/tinyllama/gsm8k.jsonl.gz",
+          "requests": 128,
+          "sha256": "11d2a1043f4abcd3a778c251848d544a4327e2d92217dba48064c93aba53ce69"
+        },
+        "bbh": {
+          "file": "inputs/tinyllama/bbh.jsonl.gz",
+          "requests": 128,
+          "sha256": "949d9a8423e62c705280fc598d2d0da4d2b99a93761309e3db3435e41b75b1d2"
+        },
+        "math500": {
+          "file": "inputs/tinyllama/math500.jsonl.gz",
+          "requests": 128,
+          "sha256": "f349d58da8b20355493f23d47e77b919ed7632bc306d181f59010b149ff6f75e"
+        }
+      }
+    },
+    "olmo": {
+      "model_id": "smcleish/Recurrent-OLMo-2-0425-train-recurrence-32",
+      "tasks": {
+        "humaneval-plus": {
+          "file": "inputs/olmo/humaneval-plus.jsonl.gz",
+          "requests": 164,
+          "sha256": "abd2ff9d0b53d3d06e78708599cba49019685da83ec8afea45e80081b8b3e0ce"
+        },
+        "mbpp-plus": {
+          "file": "inputs/olmo/mbpp-plus.jsonl.gz",
+          "requests": 128,
+          "sha256": "d64d1915cacfe48620e011e80184b04c5ebb8b15df9a4c96ad9bbc5f192bf5f7"
+        },
+        "gsm8k": {
+          "file": "inputs/olmo/gsm8k.jsonl.gz",
+          "requests": 128,
+          "sha256": "118d91b56dfce3da29f92b3e66e7f2928f92411fc0fb8996d4684e2a6f649e70"
+        },
+        "bbh": {
+          "file": "inputs/olmo/bbh.jsonl.gz",
+          "requests": 128,
+          "sha256": "46ff7a7aee6b66b0b1dc60f075017e05e5609e6fbfdcd24883b33ecae73596d8"
+        },
+        "math500": {
+          "file": "inputs/olmo/math500.jsonl.gz",
+          "requests": 128,
+          "sha256": "e53e82ecc66a4a3318e55bf432965e3a5ff1c8d33c42b73c34c7cd85410f6e86"
+        }
+      }
+    }
+  }
+}

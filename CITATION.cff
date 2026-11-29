@@ -1,0 +1,55 @@
+cff-version: 1.2.0
+message: "If you use LoopAhead, please cite the paper below."
+title: "LoopAhead: Meet the Future Halfway"
+type: software
+version: 0.1.0
+date-released: 2026-11-30
+url: "https://github.com/whucs21Mzy/loopahead"
+repository-code: "https://github.com/whucs21Mzy/loopahead"
+abstract: >-
+  Foresight-guided speculative decoding for looped and recurrent transformers
+  in SGLang. LoopAhead uses early-loop predictions and contextual candidate
+  memory to advance multiple tokens through the full target recurrence,
+  without training a separate draft model.
+keywords:
+  - speculative decoding
+  - self-speculative decoding
+  - looped transformers
+  - recurrent transformers
+  - recurrent language models
+  - training-free
+  - SGLang
+authors:
+  - family-names: Ma
+    given-names: Ziyang
+    affiliation: Wuhan University
+  - family-names: Zhang
+    given-names: Zihong
+    affiliation: Wuhan University
+  - family-names: Dong
+    given-names: Tinghao
+    affiliation: Wuhan University
+  - family-names: Li
+    given-names: Zuchao
+    affiliation: Wuhan University
+  - family-names: Zhang
+    given-names: Lefei
+    affiliation: Wuhan University
+preferred-citation:
+  type: generic
+  title: "Meet the Future Halfway: Foresight-Guided Speculative Decoding for Looped Transformers"
+  year: 2026
+  month: 10
+  date-published: 2026-10-12
+  url: "https://openreview.net/forum?id=kwTFlHbCax"
+  authors:
+    - family-names: Ma
+      given-names: Ziyang
+    - family-names: Zhang
+      given-names: Zihong
+    - family-names: Dong
+      given-names: Tinghao
+    - family-names: Li
+      given-names: Zuchao
+    - family-names: Zhang
+      given-names: Lefei

@@ -1,0 +1,48 @@
+[build-system]
+requires = ["setuptools>=68", "wheel", "Cython>=3.0,<4"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "loopahead"
+version = "0.1.0"
+description = "Foresight-guided speculative decoding for looped and recurrent transformers"
+readme = "README.md"
+requires-python = ">=3.11,<3.12"
+authors = [
+  {name = "Ziyang Ma"},
+  {name = "Zihong Zhang"},
+  {name = "Tinghao Dong"},
+  {name = "Zuchao Li"},
+  {name = "Lefei Zhang"},
+]
+keywords = ["speculative-decoding", "looped-transformers", "recurrent-language-models", "sglang", "training-free", "llm-inference"]
+dependencies = [
+    "sglang==0.5.14",
+    "torch==2.11.0",
+    "transformers==5.8.1",
+]
+
+[project.optional-dependencies]
+test = ["pytest>=8", "pytest-subtests>=0.14"]
+
+[project.scripts]
+loopahead = "loopahead.cli:main"
+loopahead-benchmark = "loopahead.benchmark:main"
+
+[project.urls]
+Repository = "https://github.com/whucs21Mzy/loopahead"
+Paper = "https://openreview.net/forum?id=kwTFlHbCax"
+Issues = "https://github.com/whucs21Mzy/loopahead/issues"
+
+[tool.setuptools]
+license-files = ["LICENSES/*.txt"]
+
+[tool.setuptools.packages.find]
+include = ["loopahead*"]
+
+[tool.setuptools.package-data]
+loopahead = ["profiles.json", "calibration/*.json", "csrc/*.pyx", "csrc/automaton.cpp"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "--import-mode=importlib"

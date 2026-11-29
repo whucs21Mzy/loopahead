@@ -1,0 +1,216 @@
+{
+  "schema": "raven_tree_cost_v1",
+  "diagnostic_only": true,
+  "timing_eligible": false,
+  "identity": {
+    "model_path": "@checkpoint",
+    "model_config_sha256": "8830b512045aad0ce53eef152f8b618ab7da82d01906a9b9bc4db93fc19735aa",
+    "S": 32,
+    "K": 4,
+    "gpu": "NVIDIA GeForce RTX 3090",
+    "capability": [
+      8,
+      6
+    ],
+    "numeric_env": {
+      "LOOPAHEAD_RAVEN_ORDINARY_CAUSAL_WIDE": "1",
+      "LOOPAHEAD_RAVEN_ORDINARY_CAUSAL_START": "always",
+      "LOOPAHEAD_RAVEN_ORDINARY_CAUSAL_BIRTHS": "6",
+      "LOOPAHEAD_RAVEN_ORDINARY_CAUSAL_ROWS": "64",
+      "LOOPAHEAD_RAVEN_ORDINARY_PATCH_BATCHES": "0",
+      "LOOPAHEAD_RAVEN_ORDINARY_COALESCED_PASSES": "0",
+      "LOOPAHEAD_RAVEN_ORDINARY_CORE_K": "1",
+      "LOOPAHEAD_RAVEN_ORDINARY_TWO_CYCLE": "0",
+      "LOOPAHEAD_RAVEN_PRIVATE_STAIRCASE_CYCLES": "0",
+      "LOOPAHEAD_RAVEN_PRIVATE_DECODE_GRAPHS": "0",
+      "LOOPAHEAD_RAVEN_BLOCK_CORE_GROUP": "0",
+      "LOOPAHEAD_RAVEN_CONTINUOUS_WINDOW": "off",
+      "LOOPAHEAD_RAVEN_POSITION_SEED": "0",
+      "LOOPAHEAD_RAVEN_FUSED_ROPE": "1",
+      "LOOPAHEAD_RAVEN_SMALL_INVARIANT_GEMM": "1",
+      "LOOPAHEAD_RAVEN_Q1_TREE_MIN_PARENT_ACCEPT": "0.65",
+      "LOOPAHEAD_RAVEN_FUSED_RMS": "1",
+      "LOOPAHEAD_RAVEN_SMALL_GEMM_TILE": "adaptive32",
+      "LOOPAHEAD_RAVEN_TWO_SOURCE_ADAPTER": "1",
+      "LOOPAHEAD_RAVEN_TWO_SOURCE_ADAPTER_CHECK": "0",
+      "LOOPAHEAD_RAVEN_ORDINARY_K_CARRY": "1",
+      "LOOPAHEAD_RAVEN_ORDINARY_K_MAX_WIDTH": "16",
+      "LOOPAHEAD_RAVEN_Q1_BULK_MATERIALIZE": "0",
+      "LOOPAHEAD_RAVEN_CONFLICT_PARK": "off",
+      "LOOPAHEAD_RAVEN_CONFLICT_HOLD": "early",
+      "LOOPAHEAD_RAVEN_STABLE_WAVEFRONT": "off",
+      "LOOPAHEAD_RAVEN_STABLE_WAVEFRONT_CAPTURE": "0",
+      "LOOPAHEAD_RAVEN_Q1_STATE_REUSE": "off",
+      "LOOPAHEAD_CAUSAL_GROUP_ATTENTION": "off",
+      "LOOPAHEAD_CAUSAL_GROUP_JOINT": "0",
+      "LOOPAHEAD_OLMO_QK_NORM_DISPATCH": "1",
+      "LOOPAHEAD_OLMO_QK_ROPE": "1",
+      "LOOPAHEAD_RAVEN_TREE_SHARED_METADATA": "1",
+      "LOOPAHEAD_RAVEN_JOINT_Q1_CAPTURE": "1",
+      "LOOPAHEAD_RAVEN_JOINT_Q1_MAX_NORMAL": "4",
+      "LOOPAHEAD_RAVEN_JOINT_Q1_CORE": "joined",
+      "LOOPAHEAD_RAVEN_JOINT_Q1_K_CAPTURE": "1",
+      "LOOPAHEAD_RAVEN_JOINT_Q1_K": "1",
+      "LOOPAHEAD_RAVEN_JOINT_Q1_POST_CAPTURE": "1",
+      "LOOPAHEAD_RAVEN_JOINT_Q1_POST_CHECK": "0",
+      "LOOPAHEAD_RAVEN_JOINT_Q1_POST": "1",
+      "LOOPAHEAD_RAVEN_JOINT_Q1_TILE_BUDGET": "off",
+      "LOOPAHEAD_RAVEN_JOINT_Q1_BASE_BUDGET": "0",
+      "LOOPAHEAD_RAVEN_ORDINARY_REPAIR": "off",
+      "LOOPAHEAD_RAVEN_ORDINARY_REPAIR_SPAN": "2",
+      "LOOPAHEAD_RAVEN_ORDINARY_REPAIR_LEAVES": "4",
+      "LOOPAHEAD_RAVEN_ORDINARY_REPAIR_CONTINUATION": "off",
+      "LOOPAHEAD_RAVEN_ORDINARY_REPAIR_EARLY_SUCCESSORS": "off",
+      "LOOPAHEAD_RAVEN_ORDINARY_REPAIR_MIN_GAIN": "0.0125",
+      "LOOPAHEAD_RAVEN_Q1_SIBLING_SCOPE": "repair",
+      "LOOPAHEAD_RAVEN_Q1_SIBLING_SUFFIX": "0",
+      "LOOPAHEAD_RAVEN_Q1_SIBLING_CAPACITY": "4",
+      "LOOPAHEAD_RAVEN_Q1_SIBLING_PER_TREE": "1",
+      "LOOPAHEAD_RAVEN_Q1_SIBLING_CAUSAL": "1",
+      "LOOPAHEAD_RAVEN_Q1_SIBLING_REUSE": "0",
+      "LOOPAHEAD_RAVEN_Q1_SIBLING_CHECK": "0",
+      "LOOPAHEAD_RAVEN_Q1_SIBLING_LAYOUT": "heads",
+      "LOOPAHEAD_RAVEN_Q1_REPAIR_COVERAGE": "0",
+      "LOOPAHEAD_RAVEN_Q1_REPAIR_COVERAGE_RECORDS": "0",
+      "LOOPAHEAD_RAVEN_Q1_FINAL_PREFIX_CAPTURE": "0",
+      "LOOPAHEAD_RAVEN_Q1_FINAL_PREFIX_CHECK": "0",
+      "LOOPAHEAD_RAVEN_Q1_FINAL_PREFIX": "off",
+      "LOOPAHEAD_RAVEN_JOINT_Q1_K_MAX_NORMAL": "4"
+    }
+  },
+  "costs": [
+    {
+      "signature": [
+        1,
+        16,
+        1024
+      ],
+      "normal": 1,
+      "tree": 16,
+      "prefix_upper": 1024,
+      "prefix": 1019,
+      "start_stages": [
+        4
+      ],
+      "live_input_sha256": "b16d166e66d1d50461463db2148fd2d8fdebe33ea495d4702bc6941377259548",
+      "live_state_restored_exact": true,
+      "common_hidden_max_error": 0.0,
+      "common_KV_max_error": 0.0,
+      "root_ms": [
+        6.341631889343262,
+        6.342656135559082,
+        6.337535858154297
+      ],
+      "tree_ms": [
+        8.831999778747559,
+        8.833024024963379,
+        8.840191841125488
+      ],
+      "root_lower_ms": 6.337535858154297,
+      "tree_upper_ms": 8.840191841125488,
+      "rounds": 3,
+      "samples_per_round": 3
+    },
+    {
+      "signature": [
+        3,
+        16,
+        2048
+      ],
+      "normal": 3,
+      "tree": 16,
+      "prefix_upper": 2048,
+      "prefix": 1146,
+      "start_stages": [
+        12,
+        8,
+        4
+      ],
+      "live_input_sha256": "6c66b6876cdbe5e3505a5848c17abe24c6c1755810e592192584a2c2fb7791a2",
+      "live_state_restored_exact": true,
+      "common_hidden_max_error": 0.0,
+      "common_KV_max_error": 0.0,
+      "root_ms": [
+        6.710271835327148,
+        6.713344097137451,
+        6.710271835327148
+      ],
+      "tree_ms": [
+        8.984576225280762,
+        8.979455947875977,
+        8.977408409118652
+      ],
+      "root_lower_ms": 6.710271835327148,
+      "tree_upper_ms": 8.984576225280762,
+      "rounds": 3,
+      "samples_per_round": 3
+    },
+    {
+      "signature": [
+        1,
+        16,
+        2048
+      ],
+      "normal": 1,
+      "tree": 16,
+      "prefix_upper": 2048,
+      "prefix": 1180,
+      "start_stages": [
+        4
+      ],
+      "live_input_sha256": "0fecd23b8395e44c57a1ec6cb2509015664a7c1370b84bac0c3e962a3b4423e1",
+      "live_state_restored_exact": true,
+      "common_hidden_max_error": 0.0,
+      "common_KV_max_error": 0.0,
+      "root_ms": [
+        6.43071985244751,
+        6.429696083068848,
+        6.43174409866333
+      ],
+      "tree_ms": [
+        9.013248443603516,
+        9.012224197387695,
+        9.011199951171875
+      ],
+      "root_lower_ms": 6.429696083068848,
+      "tree_upper_ms": 9.013248443603516,
+      "rounds": 3,
+      "samples_per_round": 3
+    },
+    {
+      "signature": [
+        4,
+        16,
+        2048
+      ],
+      "normal": 4,
+      "tree": 16,
+      "prefix_upper": 2048,
+      "prefix": 1183,
+      "start_stages": [
+        12,
+        8,
+        8,
+        4
+      ],
+      "live_input_sha256": "1e501a459a7470fe47e9f7eb5fbb50c446d84588fede4d4d8b84e4f062f30914",
+      "live_state_restored_exact": true,
+      "common_hidden_max_error": 0.0,
+      "common_KV_max_error": 0.0,
+      "root_ms": [
+        6.775807857513428,
+        6.775807857513428,
+        6.775807857513428
+      ],
+      "tree_ms": [
+        9.288703918457031,
+        9.286656379699707,
+        9.288703918457031
+      ],
+      "root_lower_ms": 6.775807857513428,
+      "tree_upper_ms": 9.288703918457031,
+      "rounds": 3,
+      "samples_per_round": 3
+    }
+  ]
+}
