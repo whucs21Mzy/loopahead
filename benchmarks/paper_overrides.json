@@ -1,0 +1,23 @@
+{
+  "ouro-2.6b": {
+    "tree_nodes": 8,
+    "tree_depth": 8,
+    "reserve": 0,
+    "breadth": 1,
+    "environment": {
+      "LOOPAHEAD_Q1_TREE_EXPANSION_BREADTH": "1",
+      "LOOPAHEAD_Q1_TREE_Q1_PRIORITY": "0",
+      "LOOPAHEAD_Q1_TREE_SUFFIX_BACKOFF": "2"
+    }
+  },
+  "huginn": {
+    "tree_nodes": 12,
+    "tree_depth": 8,
+    "reserve": 4,
+    "breadth": 4,
+    "environment": {
+      "LOOPAHEAD_Q1_TREE_CAPTURE_WIDTHS": "1,4,8,12",
+      "LOOPAHEAD_RAVEN_JOINT_Q1_TREE_WIDTHS": "12"
+    }
+  }
+}

@@ -36,6 +36,14 @@ def write_json(path, value):
     path.write_text(json.dumps(value, indent=2) + '\n')
 
 
+def paper_profile(name):
+    profile = load_profile(name)
+    path = ROOT / 'benchmarks/paper_overrides.json'
+    overrides = json.loads(path.read_text()).get(name, {})
+    environment = profile.environment | overrides.pop('environment', {})
+    return profile.override(**overrides, environment=environment)
+
+
 def load_workload(models, tasks, limit=None):
     manifest = json.loads((ROOT / 'benchmarks/manifest.json').read_text())
     workload = {}
@@ -130,17 +138,19 @@ def run_session(args, job, gpu, port, workload, protocol_hash):
         return
     attempt = directory / f'attempt-{len(list(directory.glob("attempt-*"))) + 1}'
     attempt.mkdir()
-    profile = load_profile(model)
+    profile = paper_profile(model)
     checkpoint = args.model_root / profile.model_id.split('/')[-1]
     command = [sys.executable, '-m', 'loopahead', '--model-path', str(checkpoint),
                '--profile', model, '--method', method, '--port', str(port)]
+    for field in ['tree_nodes', 'tree_depth', 'reserve', 'breadth']:
+        command += ['--' + field.replace('_', '-'), str(getattr(profile, field))]
     if args.mem_fraction_static is not None:
         command += ['--mem-fraction-static', str(args.mem_fraction_static)]
     write_json(attempt / 'launch.json', dict(command=command, gpu=gpu, profile=asdict(profile)))
     print(f'GPU {gpu}: {model}, {method}, repeat {repeat + 1}', flush=True)
     log = attempt / 'server.log'
     summaries, files = {}, {}
-    with server(command, gpu, log, args.startup_timeout, args.env) as url:
+    with server(command, gpu, log, args.startup_timeout, profile.environment | args.env) as url:
         warmup(url, load_inputs(workload[model, args.tasks[0]]['path']))
         for task in args.tasks:
             item = workload[model, task]
@@ -251,14 +261,15 @@ def main(argv=None):
         checkpoints[model] = dict(path=str(checkpoint), metadata={
             p.name: sha256(p) for p in checkpoint.glob('*.json')})
     protocol = dict(plan, inputs={f'{m}/{t}': v for (m, t), v in workload.items()},
-                    checkpoints=checkpoints, profiles={m: asdict(load_profile(m)) for m in args.models},
+                    checkpoints=checkpoints, profiles={m: asdict(paper_profile(m)) for m in args.models},
                     mem_fraction_static=args.mem_fraction_static, environment=args.env,
                     runtime={name: version(name) for name in ['sglang', 'torch', 'transformers']},
                     source={str(p.relative_to(ROOT)): sha256(p) for p in
                             [*sorted((ROOT / 'loopahead').rglob('*.py')),
                              *sorted((ROOT / 'loopahead/csrc').glob('*')),
                              *sorted((ROOT / 'loopahead/calibration').glob('*.json')),
-                             ROOT / 'scripts/benchmark_main.py', ROOT / 'pyproject.toml']
+                             ROOT / 'scripts/benchmark_main.py', ROOT / 'benchmarks/paper_overrides.json',
+                             ROOT / 'pyproject.toml']
                             if p.is_file() and p.name != '_automaton.cpp'})
     protocol_hash = hashlib.sha256(json.dumps(protocol, sort_keys=True).encode()).hexdigest()
     if args.output.exists():

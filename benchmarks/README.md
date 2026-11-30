@@ -37,8 +37,14 @@ weight the five tasks equally; repeated runs are averaged after pairing.
 
 The model directory names are the final component of each Hugging Face ID,
 for example `models/Ouro-2.6B` and
-`models/Recurrent-Llama-3.2-train-recurrence-32`. The selected recurrent and
-tree settings are in [profiles.json](../loopahead/profiles.json).
+`models/Recurrent-Llama-3.2-train-recurrence-32`. The script combines the
+standard [profiles](../loopahead/profiles.json) with
+[paper overrides](paper_overrides.json) for the measured Ouro-2.6B and Huginn
+trees. These settings apply to both methods in each pair. Launch records and
+the resume protocol include the resolved profile and environment.
+
+The [paper results](results/README.md) include all six methods for all 30
+model/task pairs, with a compact CSV of model means.
 
 For another GPU, pass `--env LOOPAHEAD_RAVEN_TREE_COST_ADMISSION=off` to disable
 OLMo's bundled 3090 calibration, or pass a matching cost profile with

@@ -102,8 +102,14 @@ HTTPServer(('127.0.0.1', int(sys.argv[2])), Handler).serve_forever()
             os.kill(pid, 0)
 
 
-def test_suite_replays_eos_pairs_on_one_gpu_and_resumes_checked_outputs(suite, tmp_path, monkeypatch):
-    checkpoint = tmp_path / 'models/Ouro-1.4B'
+@pytest.mark.parametrize('model,checkpoint_name,nodes,depth,reserve,breadth,stages', [
+    ('ouro-1.4b', 'Ouro-1.4B', 8, 6, 2, 4, 4),
+    ('ouro-2.6b', 'Ouro-2.6B', 8, 8, 0, 1, 4),
+    ('huginn', 'huginn-0125', 12, 8, 4, 4, 8),
+])
+def test_suite_replays_eos_pairs_on_one_gpu_and_resumes_checked_outputs(
+        suite, tmp_path, monkeypatch, model, checkpoint_name, nodes, depth, reserve, breadth, stages):
+    checkpoint = tmp_path / 'models' / checkpoint_name
     checkpoint.mkdir(parents=True)
     (checkpoint / 'config.json').write_text('{}')
     calls, requests = [], []
@@ -111,6 +117,15 @@ def test_suite_replays_eos_pairs_on_one_gpu_and_resumes_checked_outputs(suite, t
     @contextmanager
     def fake_server(command, gpu, log, timeout, overrides):
         method = command[command.index('--method') + 1]
+        for flag, value in [('--tree-nodes', nodes), ('--tree-depth', depth),
+                            ('--reserve', reserve), ('--breadth', breadth)]:
+            assert command[command.index(flag) + 1] == str(value)
+        if model == 'huginn':
+            assert overrides['LOOPAHEAD_RAVEN_JOINT_Q1_TREE_WIDTHS'] == '12'
+            assert overrides['LOOPAHEAD_Q1_TREE_CAPTURE_WIDTHS'] == '1,4,8,12'
+        if model == 'ouro-2.6b':
+            assert overrides['LOOPAHEAD_Q1_TREE_EXPANSION_BREADTH'] == '1'
+            assert overrides['LOOPAHEAD_Q1_TREE_Q1_PRIORITY'] == '0'
         calls.append((gpu, method))
         log.touch()
 
@@ -127,7 +142,7 @@ def test_suite_replays_eos_pairs_on_one_gpu_and_resumes_checked_outputs(suite, t
                 metrics = dict(request_id=rid, decode_tokens=1,
                                decode_seconds=0.05 if method == 'loopahead' else 0.1)
                 if method == 'loopahead':
-                    metrics.update(pipeline_cycles=1, pipeline_stages=4)
+                    metrics.update(pipeline_cycles=1, pipeline_stages=stages)
                 with log.open('a') as stream:
                     stream.write('generation_metrics ' + json.dumps(metrics) + '\n')
                 eos = params['stop_token_ids'][0]
@@ -157,7 +172,7 @@ def test_suite_replays_eos_pairs_on_one_gpu_and_resumes_checked_outputs(suite, t
 
     monkeypatch.setattr(suite, 'server', fake_server)
     output = tmp_path / 'results'
-    args = ['--model-root', str(tmp_path / 'models'), '--models', 'ouro-1.4b',
+    args = ['--model-root', str(tmp_path / 'models'), '--models', model,
             '--tasks', 'humaneval-plus', 'mbpp-plus', '--gpus', '3',
             '--repeats', '1', '--limit', '2', '--output', str(output)]
     suite.main(args)
@@ -166,7 +181,10 @@ def test_suite_replays_eos_pairs_on_one_gpu_and_resumes_checked_outputs(suite, t
     summaries = list(csv.DictReader((output / 'summary.csv').open()))
     assert len(summaries) == 4
     assert all(float(row['speedup']) == 2 for row in summaries if row['method'] == 'loopahead')
-    assert all(float(row['gamma_cycle']) == 4 for row in summaries if row['method'] == 'loopahead')
+    assert all(float(row['gamma_cycle']) == stages for row in summaries if row['method'] == 'loopahead')
+    protocol = json.loads((output / 'protocol.json').read_text())
+    assert protocol['profiles'][model]['tree_nodes'] == nodes
+    assert protocol['profiles'][model]['reserve'] == reserve
     suite.main(args + ['--resume'])
     assert len(calls) == 2
     saved = next(output.glob('*/repeat-0/loopahead/attempt-1/*/requests.jsonl'))

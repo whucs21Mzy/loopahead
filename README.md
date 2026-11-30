@@ -4,7 +4,7 @@
 
 Ziyang Ma, Zihong Zhang, Tinghao Dong, Zuchao Li, Lefei Zhang · Wuhan University
 
-[Preprint: 12 October 2026](https://openreview.net/forum?id=kwTFlHbCax) · [Quick start](#quick-start) · [Evaluation](#main-table-evaluation) · [Citation](#citation)
+[Preprint: 12 October 2026](https://openreview.net/forum?id=kwTFlHbCax) · [Results](#results) · [Quick start](#quick-start) · [Evaluation](#main-table-evaluation) · [Citation](#citation)
 
 LoopAhead is a training-free speculative decoder for **looped and recurrent
 transformers**, implemented in SGLang. It uses early-loop predictions to extend
@@ -13,6 +13,25 @@ pipeline. The full-depth target model verifies the output. Supported models
 include Ouro, Huginn, Raven-Llama, recurrent TinyLlama, and recurrent OLMo.
 
 ![LoopAhead framework: early-loop readouts supply contextual candidates, intermediate readouts correct branches, and full-depth verification commits tokens.](assets/framework.png)
+
+## Results
+
+Mean decode speedup over native SGLang AR on RTX 3090, with greedy decoding
+and normal EOS. HumanEval+, MBPP+, MATH500, BBH, and GSM8K have equal weight.
+
+| Model | SSSD | NGRAM | RACER | WFD | LoopSpec | LoopAhead |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Ouro-1.4B | 1.17× | 1.87× | 2.33× | 2.71× | 2.94× | **3.75×** |
+| Ouro-2.6B | 1.26× | 1.93× | 2.63× | 3.10× | 3.36× | **4.82×** |
+| Huginn | 1.27× | 1.51× | 2.13× | 3.01× | 4.25× | **4.81×** |
+| Raven-Llama | 2.04× | 1.69× | 2.01× | 4.67× | 5.92× | **7.18×** |
+| TinyLlama | 2.72× | 1.75× | 2.23× | 5.71× | 7.09× | **7.97×** |
+| OLMo-2 | 1.64× | 2.30× | 2.43× | 4.25× | 5.44× | **7.10×** |
+
+These are the paper's main-table results. LoopSpec uses its best tuned
+configuration; LoopSpec and LoopAhead average three paired runs.
+[Per-task results](benchmarks/results/main.csv) and
+[model means](benchmarks/results/model_means.csv) include acceptance lengths.
 
 ## Quick start
 
@@ -38,10 +57,8 @@ curl http://127.0.0.1:30000/v1/chat/completions \
   -d '{"model":"ouro-2.6b","messages":[{"role":"user","content":"Explain recurrent transformers in two sentences."}],"temperature":0,"max_tokens":128}'
 ```
 
-The default profiles use the paper's selected settings: `q1/q2=1/2` for Ouro,
-`4/8` for Raven-Llama, TinyLlama, and OLMo, and `4/12` for Huginn. The first
-readout is also the pipeline step size `K`; the full recurrence is 4 for Ouro
-and 32 for the other models. Each model uses one profile across all tasks.
+The default profiles use two tree budgets: 8 nodes / depth 6 for Ouro and
+Huginn, and 16 nodes / depth 12 for Raven-Llama, TinyLlama, and OLMo.
 Recurrent profiles use SGLang's batch-invariant deterministic kernels.
 
 Add `--method ar` to serve native SGLang AR with the same model and kernel
@@ -49,14 +66,27 @@ profile. Tree and readout options are available through `loopahead --help`.
 
 ## Models
 
-| Profile | Checkpoint | q1 / q2 | Tree nodes / depth |
-| --- | --- | ---: | ---: |
-| `ouro-1.4b` | [ByteDance/Ouro-1.4B](https://huggingface.co/ByteDance/Ouro-1.4B) | 1 / 2 | 8 / 6 |
-| `ouro-2.6b` | [ByteDance/Ouro-2.6B](https://huggingface.co/ByteDance/Ouro-2.6B) | 1 / 2 | 8 / 8 |
-| `huginn` | [tomg-group-umd/huginn-0125](https://huggingface.co/tomg-group-umd/huginn-0125) | 4 / 12 | 12 / 8 |
-| `raven-llama` | [smcleish/Recurrent-Llama-3.2-train-recurrence-32](https://huggingface.co/smcleish/Recurrent-Llama-3.2-train-recurrence-32) | 4 / 8 | 16 / 12 |
-| `tinyllama` | [smcleish/Recurrent-TinyLlama-3T-train-recurrence-32](https://huggingface.co/smcleish/Recurrent-TinyLlama-3T-train-recurrence-32) | 4 / 8 | 16 / 12 |
-| `olmo` | [smcleish/Recurrent-OLMo-2-0425-train-recurrence-32](https://huggingface.co/smcleish/Recurrent-OLMo-2-0425-train-recurrence-32) | 4 / 8 | 16 / 12 |
+Ouro repeats its entire layer stack four times. The other models run a
+prelude once, repeat a shared core 32 times, and finish with a coda once.
+For example, `2 + (4 × 32) + 2` means two prelude layers, a four-layer core
+repeated 32 times, and two coda layers.
+
+`q1` and `q2` count completed loops at the early readouts. For Huginn,
+`4 / 12` reads after core iterations 4 and 12; FINAL follows iteration 32
+and the coda. The pipeline advances `K = q1` loops per stage, with `S/K`
+stages for a target that executes `S` loops.
+
+| Profile | Checkpoint | Target layers: prelude + core × loops + coda | q1 / q2 (loops) | Tree nodes / depth |
+| --- | --- | --- | ---: | ---: |
+| `ouro-1.4b` | [Ouro-1.4B](https://huggingface.co/ByteDance/Ouro-1.4B) | 24 × 4 | 1 / 2 | 8 / 6 |
+| `ouro-2.6b` | [Ouro-2.6B](https://huggingface.co/ByteDance/Ouro-2.6B) | 48 × 4 | 1 / 2 | 8 / 6 |
+| `huginn` | [Huginn](https://huggingface.co/tomg-group-umd/huginn-0125) | 2 + (4 × 32) + 2 | 4 / 12 | 8 / 6 |
+| `raven-llama` | [Recurrent-Llama-3.2](https://huggingface.co/smcleish/Recurrent-Llama-3.2-train-recurrence-32) | 4 + (6 × 32) + 4 | 4 / 8 | 16 / 12 |
+| `tinyllama` | [Recurrent-TinyLlama-3T](https://huggingface.co/smcleish/Recurrent-TinyLlama-3T-train-recurrence-32) | 4 + (8 × 32) + 4 | 4 / 8 | 16 / 12 |
+| `olmo` | [Recurrent-OLMo-2](https://huggingface.co/smcleish/Recurrent-OLMo-2-0425-train-recurrence-32) | 4 + (6 × 32) + 4 | 4 / 8 | 16 / 12 |
+
+The 8-node tree reserves 2 nodes for side branches; the 16-node tree reserves
+4. Both use expansion breadth 4. Each model uses one profile across all tasks.
 
 The profiles `ouro-1.4b-thinking` and `ouro-2.6b-thinking` support
 [Ouro-1.4B-Thinking](https://huggingface.co/ByteDance/Ouro-1.4B-Thinking) and
@@ -72,6 +102,9 @@ a matching cost profile through `LOOPAHEAD_RAVEN_TREE_COST_PROFILE`.
 [The evaluation script](scripts/benchmark_main.py) runs the six non-Thinking
 models on HumanEval+, MBPP+, MATH500, BBH, and GSM8K. Fixed inputs and task
 stops are included: 164 prompts for HumanEval+ and 128 for each other task.
+It loads the paper's measured settings through
+[paper overrides](benchmarks/paper_overrides.json), including the tuned
+Ouro-2.6B and Huginn trees.
 
 ```bash
 python scripts/benchmark_main.py \

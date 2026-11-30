@@ -1,6 +1,7 @@
 .venv*/
 models/
 results/
+!benchmarks/results/
 build/
 dist/
 *.egg-info/
