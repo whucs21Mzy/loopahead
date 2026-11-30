@@ -42,6 +42,7 @@ The default profiles use the paper's selected settings: `q1/q2=1/2` for Ouro,
 `4/8` for Raven-Llama, TinyLlama, and OLMo, and `4/12` for Huginn. The first
 readout is also the pipeline step size `K`; the full recurrence is 4 for Ouro
 and 32 for the other models. Each model uses one profile across all tasks.
+Recurrent profiles use SGLang's batch-invariant deterministic kernels.
 
 Add `--method ar` to serve native SGLang AR with the same model and kernel
 profile. Tree and readout options are available through `loopahead --help`.

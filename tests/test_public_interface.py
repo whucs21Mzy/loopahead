@@ -34,6 +34,29 @@ def test_profile_resolves_bundled_calibration_and_keeps_explicit_kernel_choice(m
     assert Path(os.environ['LOOPAHEAD_RAVEN_TREE_COST_PROFILE']).is_file()
 
 
+@pytest.mark.parametrize('profile,config,deterministic', [
+    ('raven-llama', dict(model_type='huginn_raven', mean_recurrence=32), True),
+    ('ouro-2.6b', dict(model_type='ouro', total_ut_steps=4), False),
+])
+def test_server_launch_preserves_the_released_numeric_policy(profile, config, deterministic, monkeypatch):
+    import os
+    from types import SimpleNamespace
+    from transformers import PreTrainedConfig
+    from sglang.srt.server_args import ServerArgs
+    from sglang.srt.entrypoints import http_server
+    from loopahead.cli import main
+
+    launched = []
+    monkeypatch.setattr(os, 'environ', dict(os.environ))
+    monkeypatch.setattr(PreTrainedConfig, 'get_config_dict', lambda *a, **k: (config, {}))
+    monkeypatch.setattr(ServerArgs, 'from_cli_args', lambda args: SimpleNamespace(**vars(args)))
+    monkeypatch.setattr('loopahead.integrations.sglang.install_sglang_config_compatibility', lambda name: name)
+    monkeypatch.setattr(http_server, 'launch_server', lambda args, **hooks: launched.append(args))
+    main(['--model-path', '/checkpoint', '--profile', profile, '--method', 'ar'])
+    assert len(launched) == 1
+    assert launched[0].enable_deterministic_inference is deterministic
+
+
 def test_bundled_automaton_is_importable_and_rolls_back_cursor():
     automaton = load_automaton()(100)
     automaton.init_logits(64, 8)

@@ -66,6 +66,8 @@ def main(argv=None):
                                               revision=args.revision)
     if config.get('model_type') not in {'ouro', 'huginn_raven'}:
         args_parser.error('the checkpoint must be a supported looped or recurrent transformer')
+    if config['model_type'] == 'huginn_raven':
+        args.enable_deterministic_inference = True
     if recurrence_count(SimpleNamespace(**config)) != profile.recurrence:
         args_parser.error('the profile must preserve the checkpoint full recurrence count')
     if args.method == 'loopahead' and config['model_type'] == 'ouro' and profile.step_size != 1:
