@@ -1,7 +1,7 @@
 # Paper results
 
 Decode results from Table 1 of
-[Meet the Future Halfway: Foresight-Guided Speculative Decoding for Looped Transformers](https://openreview.net/forum?id=kwTFlHbCax).
+[Meet the Future Halfway: Foresight-Guided Speculative Decoding for Looped Transformers](https://arxiv.org/abs/2611.40037).
 All methods use SGLang on RTX 3090, temperature 0, normal EOS and task stops,
 with generation/context limits of 1,024/2,048 tokens.
 

@@ -1,10 +1,10 @@
 # LoopAhead
 
-**[Meet the Future Halfway: Foresight-Guided Speculative Decoding for Looped Transformers](https://openreview.net/forum?id=kwTFlHbCax)**
+**[Meet the Future Halfway: Foresight-Guided Speculative Decoding for Looped Transformers](https://arxiv.org/abs/2611.40037)**
 
 Ziyang Ma, Zihong Zhang, Tinghao Dong, Zuchao Li, Lefei Zhang · Wuhan University
 
-[Preprint: 12 October 2026](https://openreview.net/forum?id=kwTFlHbCax) · [Results](#results) · [Quick start](#quick-start) · [Evaluation](#main-table-evaluation) · [Citation](#citation)
+[arXiv](https://arxiv.org/abs/2611.40037) · [Preprint: 12 October 2026](https://openreview.net/forum?id=kwTFlHbCax) · [Results](#results) · [Quick start](#quick-start) · [Evaluation](#main-table-evaluation) · [Citation](#citation)
 
 LoopAhead is a training-free speculative decoder for **looped and recurrent
 transformers**, implemented in SGLang. It uses early-loop predictions to extend
@@ -149,8 +149,10 @@ Run the checks with `python -m pip install -e '.[test]'` and `python -m pytest`.
   title  = {Meet the Future Halfway: Foresight-Guided Speculative Decoding for Looped Transformers},
   author = {Ziyang Ma and Zihong Zhang and Tinghao Dong and Zuchao Li and Lefei Zhang},
   year   = {2026},
-  month  = oct,
-  url    = {https://openreview.net/forum?id=kwTFlHbCax}
+  eprint = {2611.40037},
+  archivePrefix = {arXiv},
+  primaryClass = {cs.AI},
+  url    = {https://arxiv.org/abs/2611.40037}
 }
 ```
 

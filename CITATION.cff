@@ -39,9 +39,10 @@ preferred-citation:
   type: generic
   title: "Meet the Future Halfway: Foresight-Guided Speculative Decoding for Looped Transformers"
   year: 2026
-  month: 10
-  date-published: 2026-10-12
-  url: "https://openreview.net/forum?id=kwTFlHbCax"
+  month: 11
+  date-published: 2026-11-29
+  doi: "10.48550/arXiv.2611.40037"
+  url: "https://arxiv.org/abs/2611.40037"
   authors:
     - family-names: Ma
       given-names: Ziyang

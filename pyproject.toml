@@ -31,7 +31,7 @@ loopahead-benchmark = "loopahead.benchmark:main"
 
 [project.urls]
 Repository = "https://github.com/whucs21Mzy/loopahead"
-Paper = "https://openreview.net/forum?id=kwTFlHbCax"
+Paper = "https://arxiv.org/abs/2611.40037"
 Issues = "https://github.com/whucs21Mzy/loopahead/issues"
 
 [tool.setuptools]
